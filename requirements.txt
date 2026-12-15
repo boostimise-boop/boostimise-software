@@ -1,0 +1,8 @@
+PySide6>=6.5
+Pillow>=10.0
+numpy>=2.0
+phonenumberslite>=8.13
+# The AI models run on this PC's own graphics card (engine/): ONNX Runtime's DirectML build
+# (NVIDIA, AMD and Intel alike) and OpenCV.
+onnxruntime-directml==1.23.0
+opencv-python>=4.8

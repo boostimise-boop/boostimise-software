@@ -1,0 +1,12 @@
+# Runtime data: sign-in, settings, the downloaded AI models, logs
+data/
+
+# Python / Windows build outputs
+.venv/
+env/
+build/
+dist/
+__pycache__/
+*.pyc
+
+models-to-upload/
