@@ -383,7 +383,12 @@ class DashboardPage(W.WebPage):
         stats = self.data.get("stats") or {}
         q = self.account.quota
         limit = self._daily_limit()
-        today_hint = "No daily limit" if limit is None else f"{q.remaining if q else limit} of {limit} left"
+        if q is not None and q.renew:
+            today_hint = "Renew your subscription"
+        elif q is not None and q.period == "subscription":
+            today_hint = f"{q.remaining} of {q.limit} left in your plan"
+        else:
+            today_hint = "No daily limit" if limit is None else f"{q.remaining if q else limit} of {limit} left"
         values = [(stats.get("total", 0), "All time"), (stats.get("today", 0), today_hint),
                   (stats.get("week", 0), "Since Monday"), (stats.get("month", 0), date.today().strftime("%B"))]
         for (value_lab, hint_lab), (v, hint) in zip(self.tile_widgets, values):

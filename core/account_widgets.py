@@ -50,7 +50,7 @@ class QuotaPill(QFrame):
             return
         unlimited, empty = q.remaining is None, q.remaining == 0
         text = ("Unlimited" if unlimited else f"{q.remaining} of {q.limit} free left today" if q.kind == "guest"
-                else f"{q.remaining} of {q.limit} left today")
+                else "Renew subscription" if q.renew else f"{q.remaining} of {q.limit} {q.left_label}")
         if unlimited:
             bg, border, fg = W.tint(W.PRIMARY, .1), W.tint(W.PRIMARY, .3), W.PRIMARY
         elif empty:
@@ -382,6 +382,14 @@ class LimitDialog(W.WebDialog):
             close = W.Button("Close", None, "outline")
             close.clicked.connect(self.reject)
             self.add_footer([close])
+        elif q and q.renew:
+            a_plan = "Choose a plan, or renew yours, to keep enhancing photos."
+            self.header("Subscription needed", a_plan, "clock")
+            later = W.Button("Later", None, "outline")
+            later.clicked.connect(self.reject)
+            plans = W.Button("See plans")
+            plans.clicked.connect(lambda: (self.accept(), on_plans and on_plans()))
+            self.add_footer([later, plans])
         else:
             resets = f" - your limit resets in {acc.format_reset_in(q.resets_at)}" if q and q.resets_at else ""
             self.header("Daily limit reached", f"You've enhanced {q.used if q else 0} photos today{resets}. "
@@ -395,6 +403,10 @@ class LimitDialog(W.WebDialog):
 
 # ---- the account chip in the sidebar ----------------------------------------------------------
 def quota_tooltip(q: acc.Quota) -> str:
+    if q.renew:
+        return "Renew your subscription to keep enhancing"
+    if q.period == "subscription" and q.remaining is not None:
+        return f"{q.used} of your plan's images used · ends in {acc.format_reset_in(q.resets_at)}"
     return ("Your account has no daily limit" if q.remaining is None else
             f"{q.used} used today · resets in {acc.format_reset_in(q.resets_at)}"
             + (" · sign in for more" if q.kind == "guest" else ""))
@@ -439,7 +451,7 @@ class SidebarQuota(QWidget):
         if unlimited:
             bold, rest = "Unlimited", " enhancements"
         else:
-            bold, rest = f"{q.remaining} of {q.limit}", " free left today" if q.kind == "guest" else " left today"
+            bold, rest = f"{q.remaining} of {q.limit}", " free left today" if q.kind == "guest" else f" {q.left_label}"
         x = box.left() + 34
         p.setFont(W.font(12.5, 600))
         p.setPen(QColor("#ffffff"))

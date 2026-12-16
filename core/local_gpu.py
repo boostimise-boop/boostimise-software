@@ -60,8 +60,12 @@ WATCH_MISSES = 3               # health checks unanswered in a row while it does
 BUSY_CPU_S = 0.5               # processor time used since the previous check that counts as working
 BUSY_LIMIT_S = 300             # no answer for this long is stuck all the same
 PORT_TRIES = 4                 # the port was taken between choosing it and the engine opening it
-RESTARTS = 2                   # started again after stopping by itself, at most this often ...
-RESTART_WINDOW_S = 600         # ... within this long (seconds); more often, it is given up
+RESTARTS = 3                   # started again after stopping by itself, at most this often ...
+RESTART_WINDOW_S = 600         # ... within this long (seconds); more often, it is given up. The second stop
+                               # within the window blames the graphics adapter it ran on: the next start uses another
+MAX_FALLBACKS = 6              # the engine says its backend failed and another is left (engine/gpu.py): started again,
+                               # at most this often (an adapter's two safer levels, the adapter, the next adapter's
+                               # levels, the next adapter, the processor)
 EXIT_PORT_IN_USE = 3           # engine/server.py
 DOWNLOAD_TRIES = 4             # an interrupted download continues where it stopped
 DOWNLOAD_PAUSE_S = (3, 10, 30)
@@ -103,6 +107,9 @@ class LocalGpu(QObject):
         self._started = 0.0
         self._port_tries = 0
         self._restarts: list[float] = []   # when it stopped by itself and was started again
+        self._fallbacks = 0                # times it was started again on another backend
+        self.on_cpu = False                # the engine runs on the processor (the last resort: slower)
+        self.cpu_note = ""                 # why: "<adapter> stopped responding (error 887A0005)" (engine/gpu.py bad_info)
         self._misses = 0
         self._checking = False
         self._engine_pid: int | None = None   # the engine's own process (from its health answer)
@@ -137,15 +144,15 @@ class LocalGpu(QObject):
         the GPU is ready, or getting ready - starting, downloading its models - and photos wait)."""
         st = self.state
         if not self.supported:
-            return "Photo enhancement needs Windows and a DirectX 12 graphics card."
+            return "Photo enhancement needs Windows."
         if st == "no_gpu":
-            return "This PC has no graphics card that can run the AI models (DirectX 12 is needed)."
+            return "The enhancer can't run on this PC."
         if st == "unavailable":
-            return f"This PC's graphics card can't be used now: {self.reason or 'the engine stopped'}"
+            return f"The enhancer can't run right now: {self.reason or 'it stopped'}"
         if st == "failed":
-            return f"The AI models could not be downloaded: {self.reason or 'the download stopped'}"
+            return f"The necessary files could not be downloaded: {self.reason or 'the download stopped'}"
         if st == "needs_models" and not self._wanted:
-            return "The AI models for this PC's graphics card are not downloaded."
+            return "The necessary files are not downloaded."
         return None
 
     def address(self) -> str | None:
@@ -179,7 +186,12 @@ class LocalGpu(QObject):
 
     def retry(self):
         """"Try again" after the GPU was unavailable or the download failed."""
-        self._restarts, self._failed_at = [], 0.0
+        self._restarts, self._failed_at, self._fallbacks = [], 0.0, 0
+        try:
+            from engine import gpu
+            gpu.clear_bad()                # every adapter is tried again from the best one
+        except Exception:  # noqa: BLE001
+            pass
         if self.state == "unavailable":
             self._stop_process()
         if self.state in ("unavailable", "failed"):
@@ -187,6 +199,106 @@ class LocalGpu(QObject):
         self._wanted = True
         self._has_gpu = None
         self._probe_then_advance()
+
+    def try_faster(self):
+        """"Try faster mode again" (shown while the engine runs on the processor): the adapters that failed are
+        forgotten and the engine starts again on the best one. A photo in progress is enhanced again."""
+        self._restarts, self._fallbacks = [], 0
+        try:
+            from engine import gpu
+            gpu.clear_bad()
+        except Exception:  # noqa: BLE001
+            pass
+        self._stop_process()
+        self.on_cpu, self.cpu_note = False, ""
+        self._set("unknown")
+        self._wanted = True
+        self._has_gpu = None
+        self._probe_then_advance()
+
+    def details_text(self) -> str:
+        """A short report for the person at this PC and whoever helps: the hardware found, why the enhancer is not
+        in its fastest mode, and the warnings of the engine's recent starts (the log, without its routine lines)."""
+        import platform
+        from datetime import datetime
+
+        from core import theme
+        from engine import gpu
+
+        def plain(line: str) -> str:                     # the report speaks of "adapter", like the rest of the app
+            return re.sub(r"\bGPUs?\b", "adapter", line.rstrip())[:240]
+
+        lines = [f"{theme.APP_NAME} {theme.APP_VERSION} - {platform.platform()} - {datetime.now():%Y-%m-%d %H:%M}",
+                 f"Now: {self.state}, running on {self.gpu_name or 'nothing yet'}"
+                 + (" (the processor: compatibility mode)" if self.on_cpu else ""), ""]
+        if self.reason:
+            lines += [f"Message: {self.reason}", ""]
+        adapters = gpu.list_adapters()
+        lines.append("Graphics hardware found:" if adapters else "Graphics hardware found: none")
+        lines += [f"  {a.index}: {a.name} - driver {a.driver or '?'} - {a.dedicated_mb} MB own memory, "
+                  f"{a.shared_mb} MB shared" for a in adapters]
+        bad = gpu.bad_info()
+        if bad:
+            lines += ["", "Left alone for now (the enhancer tried it and it failed):"]
+            lines += [f"  {b['adapter']} {b['why'] or 'could not be used'}" for b in bad]
+        lines += ["", "Recent warnings of the enhancer (engine.log):"]
+        lines += [f"  {plain(x)}" for x in self._log_warnings()] or ["  none"]
+        crash = self.models.ENGINE_DIR / "engine-crash.log"
+        try:
+            tail = crash.read_text(encoding="utf-8", errors="replace").splitlines()[-24:]
+        except OSError:
+            tail = []
+        if any(x.strip() for x in tail):
+            lines += ["", "Last crash (engine-crash.log):"] + [f"  {plain(x)}" for x in tail if x.strip()]
+        return "\n".join(lines) + "\n"
+
+    def _log_warnings(self, limit: int = 50) -> list[str]:
+        """The warnings and errors of the engine's log (with the lines of a traceback), the start and the end of each
+        start of the engine; the last ``limit`` lines."""
+        try:
+            with open(self.models.ENGINE_DIR / "engine.log", "rb") as f:
+                f.seek(0, 2)
+                f.seek(max(0, f.tell() - 600_000))
+                text = f.read().decode("utf-8", errors="replace")
+        except OSError:
+            return []
+        keep: list[str] = []
+        trace = 0
+        for line in text.splitlines():
+            if re.match(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+ ", line):
+                trace = 0
+                level = line.split(" ", 3)[2]
+                if (level in ("WARNING", "ERROR", "CRITICAL") or "Backend:" in line or "Engine ready" in line
+                        or "starting on 127.0.0.1" in line):
+                    keep.append(line[11:])            # without the date
+                    trace = 12 if level in ("ERROR", "CRITICAL") else 0
+            elif trace:
+                keep.append(line)
+                trace -= 1
+        return keep[-limit:]
+
+    def open_details(self) -> None:
+        """"Details": writes the report next to the engine's log and opens it (Notepad)."""
+        path = self.models.ENGINE_DIR / "details.txt"
+        try:
+            path.write_text(self.details_text(), encoding="utf-8")
+            os.startfile(str(path))                      # noqa: S606 - the user's own text editor
+        except (OSError, AttributeError) as e:
+            log.warning("Could not show the details: %s", e)
+
+    @staticmethod
+    def _faster_mode_note() -> str:
+        """Why the engine is on the processor although this PC has a graphics adapter (empty: it has none, or no
+        adapter failed)."""
+        try:
+            from engine import gpu
+
+            info = gpu.bad_info()
+        except Exception:  # noqa: BLE001
+            return ""
+        if not info:
+            return ""
+        return f"{clean_name(info[0]['adapter'])} {info[0]['why'] or 'could not be used'}"
 
     def cancel_download(self):
         if self._cancel is not None:
@@ -220,7 +332,8 @@ class LocalGpu(QObject):
                 adapter = best_adapter()
             except Exception as e:  # noqa: BLE001 - no DXGI: treated as no graphics card
                 log.warning("Could not list the graphics cards: %s", e)
-                adapter = None
+                from engine.gpu import cpu_adapter
+                adapter = cpu_adapter()
             return adapter, self.models.installed()
 
         def done(res):
@@ -248,7 +361,7 @@ class LocalGpu(QObject):
             self._set("off")
             return
         if not self._has_gpu:
-            self._set("no_gpu", "No graphics card that DirectX 12 can use was found.")
+            self._set("no_gpu", "The enhancer can't run on this PC.")
             return
         if self._proc is not None:
             if self._ready or self.state == "starting":
@@ -317,12 +430,12 @@ class LocalGpu(QObject):
             self._on_exit(code)
             return
         now = time.monotonic()
-        if self.state == "starting" and (now - self._answered_at > START_TIMEOUT_S
+        if self.state == "starting" and ((now - self._answered_at > START_TIMEOUT_S and not self._busy())
                                          or now - self._started > START_CAP_S):
             log.warning("The engine did not get ready (%.0f s, last answer %.0f s ago)", now - self._started,
                         now - self._answered_at)
             self._stop_process()
-            self._set("unavailable", "This PC's GPU took too long to get ready.")
+            self._restart_or_give_up("The enhancer took too long to get ready.", blame_now=True)
             return
         self._check_now()
 
@@ -349,7 +462,7 @@ class LocalGpu(QObject):
                 if self._misses >= WATCH_MISSES:
                     log.warning("The engine stopped answering")
                     self._stop_process()
-                    self._restart_or_give_up("This PC's enhancement engine stopped answering.")
+                    self._restart_or_give_up("This PC's enhancement engine stopped answering.", blame_now=True)
             return
         self._misses = 0
         self._answered_at = time.monotonic()
@@ -361,6 +474,8 @@ class LocalGpu(QObject):
             first = self._address is None
             self._address, self._pending = addr, None
             self.gpu_name = clean_name(h.get("gpu") or "") or self.gpu_name
+            self.on_cpu = h.get("device") == "cpu"
+            self.cpu_note = self._faster_mode_note() if self.on_cpu else ""
             if first:
                 self._port_tries = 0
                 log.info("Engine ready on %s (%.1f s)", self.gpu_name, time.monotonic() - self._started)
@@ -370,14 +485,21 @@ class LocalGpu(QObject):
                 self._set("ready")
         elif status == "unavailable":
             self._ready = False
-            reason = h.get("reason") or "This PC's graphics card can't be used."
+            reason = h.get("reason") or "The enhancer can't be used on this PC."
+            if h.get("retry") and self.enabled and self._fallbacks < MAX_FALLBACKS:
+                self._fallbacks += 1
+                log.warning("The engine's backend failed (%s): starting it again in a safer mode (%d of %d)",
+                            reason, self._fallbacks, MAX_FALLBACKS)
+                self._stop_process()
+                self._start_process()
+                return
             if self._address is None:
                 self._stop_process()          # it never took a photo: nothing to keep it for
             elif not self._timer.isActive():
                 self._timer.start(WATCH_MS)   # still serves the photos it made
             if not self.enabled:
                 return                        # "off" stays what the user sees
-            if reason.startswith("The AI models are not downloaded"):
+            if reason.startswith("The necessary files are not downloaded"):
                 self._installed = False
                 self._set("needs_models")
             else:
@@ -415,17 +537,35 @@ class LocalGpu(QObject):
         log.warning("The engine stopped by itself (exit code %s)", shown)
         self._restart_or_give_up(f"This PC's enhancement engine stopped (exit code {shown}).")
 
-    def _restart_or_give_up(self, reason: str):
+    def _restart_or_give_up(self, reason: str, blame_now: bool = False):
+        """The engine stopped by itself / hung. It is started again; when that is not the first time within
+        RESTART_WINDOW_S (or it hung), the graphics adapter it ran on is not used for a while (``gpu.mark_bad``):
+        a crash inside the driver or ONNX Runtime would only happen again, the next start takes another adapter,
+        in the end the processor."""
         if not self.enabled:
             self._set("off")
             return
         now = time.monotonic()
         self._restarts = [t for t in self._restarts if now - t < RESTART_WINDOW_S]
+        if blame_now or self._restarts:
+            self._blame_backend(reason)
         if len(self._restarts) < RESTARTS:
             self._restarts.append(now)
             self._start_process()
         else:
             self._set("unavailable", reason)
+
+    @staticmethod
+    def _blame_backend(reason: str):
+        try:
+            from engine import gpu
+
+            adapter = gpu.best_adapter()               # the one the engine chose: the same call, the same state
+            if not adapter.cpu:
+                log.warning("%s: %s is not used for a while", reason, adapter.name)
+                gpu.mark_bad(adapter, gpu.describe_failure(reason))
+        except Exception:  # noqa: BLE001 - never worse than not blaming it
+            log.exception("Could not note which adapter failed")
 
     # ---- the models --------------------------------------------------------------------------
     def _start_download(self):
@@ -454,7 +594,7 @@ class LocalGpu(QObject):
         need = (m.PACK_SIZE - have) + int(m.PACK_SIZE * UNPACKED_FACTOR) + DISK_MARGIN
         free = shutil.disk_usage(folder).free
         if free < need:
-            raise m.PackError(f"Not enough free disk space for the AI models: {need / 1e9:.1f} GB is needed on "
+            raise m.PackError(f"Not enough free disk space for the necessary files: {need / 1e9:.1f} GB is needed on "
                               f"{folder.anchor or folder}, {free / 1e9:.1f} GB is free.")
         log.info("Downloading the AI models from %s (%d of %d bytes here already)", url, have, m.PACK_SIZE)
         for attempt in range(DOWNLOAD_TRIES):
@@ -509,7 +649,7 @@ class LocalGpu(QObject):
         self._cancel = None
         self._installed = self.models.installed()
         if not self._installed:
-            self._on_download_failed(self.models.PackError("The AI models could not be unpacked."))
+            self._on_download_failed(self.models.PackError("The necessary files could not be unpacked."))
             return
         self._set("unknown")
         self._advance()
@@ -538,12 +678,13 @@ def fetch(url: str, part: Path, size: int, cancel: threading.Event, on_bytes: Ca
     if have:
         headers["Range"] = f"bytes={have}-"
     try:
-        resp = urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30)
+        resp = urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30,
+                                    context=net.ssl_context())
     except urllib.error.HTTPError as e:
         if e.code == 416 and have:
             return                      # nothing after what we have: the check decides
         if e.code in (404, 410):
-            raise PackMissing(f"The AI models are not available for download yet (HTTP {e.code}).") from None
+            raise PackMissing(f"The necessary files are not available for download yet (HTTP {e.code}).") from None
         if e.code >= 500 or e.code in (408, 429):
             raise _Interrupted(f"HTTP {e.code}") from None
         raise PackMissing(f"The AI model download was refused (HTTP {e.code}).") from None
@@ -570,7 +711,7 @@ def fetch(url: str, part: Path, size: int, cancel: threading.Event, on_bytes: Ca
                     on_bytes(done)
         except (OSError, http.client.HTTPException) as e:
             if isinstance(e, OSError) and getattr(e, "errno", None) == 28:
-                raise PackMissing("The disk is full: the AI models could not be saved.") from None
+                raise PackMissing("The disk is full: the necessary files could not be saved.") from None
             raise _Interrupted(str(e) or type(e).__name__) from None
     if done < size:
         raise _Interrupted(f"the connection closed after {done} of {size} bytes")

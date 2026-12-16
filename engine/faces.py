@@ -6,6 +6,7 @@ unchanged; RetinaFace's anchor decoding and NMS are facexlib's, in numpy.
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from itertools import product
@@ -122,7 +123,9 @@ class FaceDetector:
         x = (bgr.astype(np.float32) - np.array(self.meta["mean_bgr"], np.float32)).transpose(2, 0, 1)[None]
         sess = self.rt.session("retinaface", self.path)
         # ~750 bytes of GPU working memory per pixel (measured on DirectML)
+        t0 = time.perf_counter()
         loc, scores, landm = self.rt.run(sess, {"input": np.ascontiguousarray(x)}, need=750 * h * w)
+        self.rt.note_call("retinaface", time.perf_counter() - t0, h * w)
         loc, scores, landm = loc[0], scores[0][:, 1], landm[0]
         pri = _priors(h, w, self.meta["min_sizes"], self.meta["steps"])
         v0, v1 = self.meta["variance"]
@@ -151,6 +154,9 @@ class FaceDetector:
             s = 1600 / longest
         elif longest < 640:
             s = min(640 / longest, 4.0)
+        area = self.rt.detect_pixels()
+        if h * w * s * s > area:
+            s = (area / (h * w)) ** 0.5            # a small GPU / the processor gets a smaller picture
         img = rgb if s == 1.0 else cv2.resize(
             rgb, (round(w * s), round(h * s)), interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_CUBIC)
         dets = self._raw(np.ascontiguousarray(img[:, :, ::-1]), conf)

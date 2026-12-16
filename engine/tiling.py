@@ -7,6 +7,11 @@ on ONNX Runtime + numpy instead of torch tensors).
 * Neighbouring tiles overlap; a separable linear ramp blends them (partition of unity), streamed
   row by row so a 96 MP output never needs a float canvas of the whole image.
 * Out of GPU memory: the pass restarts with 40 % smaller tiles, down to the smallest size.
+* One call must stay short: Windows resets a GPU that does not answer for ~2 s, which a slow laptop
+  GPU may do with a big tile (the "device removed" error). The first time a model runs, two calls of
+  different size measure how long a call takes on this GPU: a fixed part plus a part per pixel
+  (``_probe``, fitted by ``Runtime.speed_fit``); tiles are then sized so a call takes about
+  ``target_s``, and a pass whose call still takes over ``hard_s`` starts again with smaller tiles.
 """
 from __future__ import annotations
 
@@ -29,6 +34,23 @@ CancelFn = Callable[[], bool]
 
 class JobCancelled(RuntimeError):
     pass
+
+
+class _TooSlow(RuntimeError):
+    """One tile call took longer than the GPU may be left alone: the pass starts again with smaller tiles."""
+
+    def __init__(self, sec_per_px: float):
+        super().__init__(f"a tile call took {sec_per_px:.2e} s per pixel")
+        self.sec_per_px = sec_per_px
+
+
+# Padded input side of the speed probe's first call: smaller inputs than the smallest tile (64 px + 2 x 24 of
+# context) say nothing about real calls (they take a different path in some drivers). The second call is up to
+# PROBE_GROWTH x as many pixels, as many as it fits the memory budget and a call is guessed to take under
+# ``target_s``; fewer than PROBE_MIN_GROWTH x and there is no second call.
+PROBE_SIDE = 128
+PROBE_GROWTH, PROBE_MIN_GROWTH = 4.0, 1.5
+MAX_EXTRAPOLATION = 6.0        # tiles are at most this many times larger than the largest call measured
 
 
 @dataclass
@@ -148,8 +170,16 @@ class TiledRunner:
     """Runs an image->image network (``forward``: float32 NCHW 0..1 -> float32 NCHW) over any image."""
 
     def __init__(self, forward: Callable[[np.ndarray], np.ndarray], *, model_scale: int, arch: str,
-                 budget_bytes: float, settings: TileSettings, multiple_of: int = 1, device: str = "gpu"):
+                 budget_bytes: float, settings: TileSettings, multiple_of: int = 1, device: str = "gpu",
+                 speed: Callable[[], tuple[float, float, int] | None] | None = None,
+                 note: Callable[[float, int], None] | None = None, target_s: float = 0.0, hard_s: float = 0.0):
+        """``speed()``: what was measured of this GPU so far, (fixed seconds, seconds per padded input pixel,
+        largest call in pixels) or None; ``note(seconds, pixels)`` reports every tile call (it feeds
+        ``speed``); ``target_s`` / ``hard_s``: the length one call should have / may not exceed (0: tiles
+        are sized by memory only)."""
         self.forward = forward
+        self.speed, self.note = speed, note
+        self.target_s, self.hard_s = float(target_s), float(hard_s)
         self.model_scale = int(model_scale)
         self.arch = arch
         self.budget = float(budget_bytes)
@@ -163,18 +193,44 @@ class TiledRunner:
         stats = TileRunStats(device=self.device)
         t0 = time.perf_counter()
         h, w = rgb.shape[:2]
-        area = self.budget / bytes_per_pixel(self.arch, self.model_scale)
+        mem_area = self.budget / bytes_per_pixel(self.arch, self.model_scale)
+        smaller: float | None = None            # a pass that was too slow / out of memory: tiles at most this large
+        if self.target_s > 0 and self.speed and self.speed() is None:
+            self._probe(mem_area)
+        logged = False
         while True:
+            area = mem_area
+            limit = self._time_area()
+            if limit is not None and limit < area:
+                if not logged:
+                    a, b, _ = self.speed()
+                    log.info("A tile call takes %.2f s + %.1f us per pixel here: tiles of at most %d px (%.1f s a call)",
+                             a, b * 1e6, limit, self.target_s)
+                    logged = True
+                area = limit
+            if smaller is not None:
+                area = min(area, smaller)
             th, tw = plan_tiles(h, w, area, self.s.context, self.s.overlap, self.s.max_side, self.s.min_side)
             try:
                 out = self._run_once(rgb, th, tw, out_scale, progress, cancelled, stats)
                 stats.seconds = time.perf_counter() - t0
                 return out, stats
+            except _TooSlow as e:
+                small = max(th, tw) <= self.s.min_side
+                log.warning("A tile call of %dx%d took too long (%.1f us per pixel)%s", tw, th, e.sec_per_px * 1e6,
+                            ": the smallest tile, going on" if small else " -> retrying with smaller tiles")
+                if small:
+                    self.hard_s = 0.0
+                else:
+                    # (the call was reported to ``note``: the next ``_time_area`` knows it, too)
+                    smaller = 0.6 * (th + 2 * self.s.context) * (tw + 2 * self.s.context)
+                if progress:
+                    progress(0.0)
             except GpuOutOfMemory:
                 stats.oom_retries += 1
                 if max(th, tw) <= self.s.min_side:
                     raise GpuOutOfMemory(f"GPU out of memory even at tile size {tw}x{th}px")
-                area = 0.6 * (th + 2 * self.s.context) * (tw + 2 * self.s.context)
+                smaller = 0.6 * (th + 2 * self.s.context) * (tw + 2 * self.s.context)
                 log.warning("GPU out of memory at tile %dx%d -> retrying with smaller tiles", tw, th)
                 if progress:
                     progress(0.0)
@@ -187,6 +243,46 @@ class TiledRunner:
         border = cv2.BORDER_REFLECT_101 if min(rgb.shape[:2]) > pad else cv2.BORDER_REPLICATE
         return cv2.copyMakeBorder(rgb, pad, pad, pad, pad, border)
 
+    def _time_area(self) -> float | None:
+        """The largest padded tile (pixels) whose call takes about ``target_s`` here; None: not measured / no limit."""
+        fit = self.speed() if (self.target_s > 0 and self.speed) else None
+        if not fit:
+            return None
+        a, b, largest = fit
+        smallest = (self.s.min_side + 2 * self.s.context) ** 2
+        if b <= 0:
+            return None
+        return max(min((self.target_s - a) / b, MAX_EXTRAPOLATION * largest), smallest)
+
+    def _probe(self, max_area: float) -> None:
+        """Times a call or two of this GPU, each size twice (the first call sets the operators up, the second
+        counts), and reports them to ``note``. The second, 4x larger call is made only when it fits ``max_area``
+        and a call of that size is not guessed (in proportion to the first) to take over ``target_s``."""
+        rng = np.random.default_rng(1)
+        m = max(self.multiple_of, 8)
+        sides = [_round_up(PROBE_SIDE, m)]
+        px_prev = t_prev = None
+        try:
+            while sides:
+                s = sides.pop()
+                px = s * s
+                if px > max_area:
+                    break
+                x = rng.random((1, 3, s, s), dtype=np.float32)
+                self.forward(x)
+                t0 = time.perf_counter()
+                self.forward(x)
+                dt = time.perf_counter() - t0
+                if self.note:
+                    self.note(dt, px)
+                if t_prev is None:                  # the first call is done: how large may the second one be?
+                    t_prev, px_prev = dt, px
+                    grow = min(PROBE_GROWTH, self.target_s / max(dt, 1e-6), max_area / px)
+                    if grow >= PROBE_MIN_GROWTH:
+                        sides.append(_round_up(int(math.sqrt(px * grow)), m))
+        except GpuOutOfMemory:
+            log.info("The speed probe ran out of GPU memory: the tiles are sized by memory only")
+
     def _infer(self, crop: np.ndarray, ws: int) -> np.ndarray:
         """uint8 HWC crop (with context) -> float32 HWC 0..255 at working scale ``ws``."""
         x = crop.astype(np.float32).transpose(2, 0, 1)[None] * np.float32(1 / 255.0)
@@ -196,7 +292,14 @@ class TiledRunner:
         if ph or pw:
             mode = "reflect" if min(hh, ww) > max(ph, pw) else "edge"
             x = np.pad(x, ((0, 0), (0, 0), (0, ph), (0, pw)), mode=mode)
+        t0 = time.perf_counter()
         y = self.forward(np.ascontiguousarray(x))[0]
+        dt = time.perf_counter() - t0
+        px = x.shape[2] * x.shape[3]
+        if self.note:
+            self.note(dt, px)
+        if self.hard_s and dt > self.hard_s and px > 4096:
+            raise _TooSlow(dt / px)
         if ph or pw:
             y = y[:, : hh * self.model_scale, : ww * self.model_scale]
         y = y.transpose(1, 2, 0)

@@ -88,7 +88,7 @@ def _base() -> str:
     problem = local_gpu.problem()
     if problem:
         raise net.HttpError(503, "gpu_unavailable", problem)
-    raise net.HttpError(503, "engine_starting", "Waiting for this PC's GPU to get ready.")
+    raise net.HttpError(503, "engine_starting", "Waiting for the enhancer to get ready.")
 
 
 def _base_for(job_id: str) -> str:
@@ -108,7 +108,7 @@ def retry_on_gpu(job: dict) -> bool:
     graphics card, ran out of memory ...): worth one more try once the engine is back."""
     code = (job.get("error") or {}).get("code")
     if code == "gpu_unavailable":
-        local_gpu.report_down("a job lost the graphics card")
+        local_gpu.report_down("a job lost the enhancer's hardware")
     return code in RETRY_ON_GPU
 
 
@@ -124,7 +124,7 @@ def wait_for_gpu(cancel: threading.Event, on_wait: Callable[[str], None] | None 
             raise net.HttpError(503, "gpu_unavailable", problem)
         if not told and on_wait is not None:
             told = True
-            on_wait("Waiting for this PC's GPU to get ready")
+            on_wait("Waiting for the enhancer to get ready")
         cancel.wait(1.0)
 
 

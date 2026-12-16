@@ -27,7 +27,7 @@ class Tool:
 
 TOOLS = [
     Tool("photo_enhancer", "Photo Enhancer", "AI Enhance", "sparkles",
-         "Enhance and upscale photos with AI (2x / 4x, face and photo restoration) on this PC's graphics card.",
+         "Enhance and upscale photos with AI (2x / 4x, face and photo restoration) on this PC.",
          "tools.photo_enhancer.page:PhotoEnhancerPage"),
     Tool("dashboard", "Dashboard", "Account", "layout-dashboard",
          "Your enhancements today, this week and this month, your plan and history - updated live.",

@@ -30,7 +30,7 @@ a = Analysis(
         (str(ROOT / "assets" / "*.svg"), "assets"),  # the style sheet's glyphs
         (str(ROOT / "assets" / "flags" / "*.svg"), "assets/flags"),  # country flags of the mobile-number form
     ],
-    hiddenimports=tool_modules + phone_modules + engine_modules + ["PySide6.QtWebSockets"],
+    hiddenimports=tool_modules + phone_modules + engine_modules + ["PySide6.QtWebSockets", "certifi"],
     excludes=["tkinter", "matplotlib", "IPython", "pytest", "torch", "tensorflow", "paddle", "jax", "openvino",
               "playwright", "anthropic", "rapidocr_onnxruntime"],
     noarchive=False,

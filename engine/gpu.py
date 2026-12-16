@@ -11,8 +11,11 @@ before the engine process is started.
 from __future__ import annotations
 
 import ctypes
+import json
 import os
+import re
 import sys
+import time
 from ctypes import wintypes
 from dataclasses import asdict, dataclass
 
@@ -20,6 +23,9 @@ MB = 1024 * 1024
 VENDORS = {0x10DE: "NVIDIA", 0x1002: "AMD", 0x1022: "AMD", 0x8086: "Intel", 0x5143: "Qualcomm", 0x1414: "Microsoft"}
 DXGI_ADAPTER_FLAG_SOFTWARE = 2
 DXGI_ERROR_NOT_FOUND = 0x887A0002
+CPU_INDEX = -1                  # the processor as a backend: no DirectML, ONNX Runtime's CPU provider
+BAD_FOR_S = 7 * 24 * 3600       # an adapter that lost its device is left alone this long (see mark_bad)
+BAD_VERSION = 4                 # = runtime.SETUP_VERSION: a build with new ways to run a GPU tries every adapter again
 
 
 @dataclass
@@ -33,10 +39,13 @@ class Adapter:
     integrated: bool
     device_id: int = 0         # PCI device id
     driver: str = ""           # driver version, e.g. 32.0.101.6987
+    cpu: bool = False          # the processor, not a graphics adapter (the last resort: slow but always works)
 
     @property
     def key(self) -> str:
         """Identifies the GPU and its driver: what a model self-test result holds for."""
+        if self.cpu:
+            return "Processor"
         return f"{self.name} [{self.vendor_id:04x}:{self.device_id:04x}] driver {self.driver or '?'}"
 
     def as_dict(self) -> dict:
@@ -45,6 +54,12 @@ class Adapter:
     @property
     def memory_budget_mb(self) -> int:
         """Memory one enhancement may use on this GPU (models + one tile's activations)."""
+        if self.cpu:
+            return int(min(max(768, self.shared_mb * 0.15), 1536))
+        if self.integrated and self.vendor in ("NVIDIA", "AMD") and 256 <= self.dedicated_mb < 2048:
+            # a small graphics card with its own memory (a 1 GB laptop NVIDIA): it can't borrow system RAM
+            # at speed, and going over its memory makes Windows reset the GPU. Half, with no 1 GB floor.
+            return int(self.dedicated_mb * 0.5)
         if self.integrated:
             # integrated GPUs work in shared system RAM: a part of it, never all
             return int(max(1024, min(self.shared_mb * 0.3, 3072)))
@@ -168,7 +183,7 @@ class MemoryMonitor:
     def __init__(self, index: int):
         self._adapter = ctypes.c_void_p()
         self._query = None
-        if sys.platform != "win32":
+        if sys.platform != "win32" or index < 0:      # index < 0: the processor, no adapter to ask
             return
         try:
             dxgi = ctypes.WinDLL("dxgi")
@@ -217,18 +232,138 @@ class MemoryMonitor:
             pass
 
 
-def best_adapter(adapters: list[Adapter] | None = None) -> Adapter | None:
-    """The adapter to run on: BOOSTIMISE_ENGINE_DEVICE (an index) if set, else the strongest one."""
+def total_ram_mb() -> int:
+    """Installed RAM (the processor backend's share of it is the engine's memory budget)."""
+    class _Mem(ctypes.Structure):
+        _fields_ = [("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD), ("ullTotalPhys", ctypes.c_uint64),
+                    ("ullAvailPhys", ctypes.c_uint64), ("ullTotalPageFile", ctypes.c_uint64),
+                    ("ullAvailPageFile", ctypes.c_uint64), ("ullTotalVirtual", ctypes.c_uint64),
+                    ("ullAvailVirtual", ctypes.c_uint64), ("ullAvailExtendedVirtual", ctypes.c_uint64)]
+    try:
+        m = _Mem()
+        m.dwLength = ctypes.sizeof(_Mem)
+        if ctypes.WinDLL("kernel32").GlobalMemoryStatusEx(ctypes.byref(m)):
+            return int(m.ullTotalPhys // MB)
+    except (OSError, AttributeError):
+        pass
+    return 8192
+
+
+def cpu_adapter() -> Adapter:
+    """The processor as a backend: used when this PC has no usable graphics adapter, or each one
+    stopped working (the device was lost). Slower than a GPU, but it does not depend on a driver."""
+    return Adapter(CPU_INDEX, "Processor", "CPU", 0, 0, total_ram_mb(), True, 0, "", True)
+
+
+def best_adapter(adapters: list[Adapter] | None = None) -> Adapter:
+    """The backend to run on. BOOSTIMISE_ENGINE_DEVICE (an adapter index, or ``cpu``) forces one;
+    otherwise the strongest adapter that has not lost its device lately (see mark_bad), and the
+    processor when there is none."""
+    forced = os.environ.get("BOOSTIMISE_ENGINE_DEVICE", "").strip().lower()
+    if forced == "cpu":
+        return cpu_adapter()
     adapters = list_adapters() if adapters is None else adapters
-    if not adapters:
-        return None
-    forced = os.environ.get("BOOSTIMISE_ENGINE_DEVICE", "").strip()
     if forced.isdigit():
         match = next((a for a in adapters if a.index == int(forced)), None)
         if match:
             return match
-    # discrete before integrated, then the most memory of its own
-    return max(adapters, key=lambda a: (not a.integrated, a.dedicated_mb))
+    bad = _bad_adapters()
+    good = [a for a in adapters if a.key not in bad]
+    if not good:
+        return cpu_adapter()
+    # discrete before integrated, then the most memory this engine may use on it (a 1 GB laptop card
+    # ranks below an integrated GPU that can borrow 6 GB)
+    return max(good, key=lambda a: (not a.integrated, a.memory_budget_mb, a.dedicated_mb))
+
+
+def _bad_file():
+    from core.paths import DATA_DIR
+    return DATA_DIR / "engine" / "bad_adapters.json"
+
+
+def _bad_records() -> dict[str, dict]:
+    """The adapters left alone now: {key: {"t": when, "why": text, "v": BAD_VERSION}}. A record of an older
+    build (BAD_VERSION), or older than BAD_FOR_S, is forgotten: an update, or a week, tries the adapter again."""
+    try:
+        data = json.loads(_bad_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError, ImportError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    now = time.time()
+    return {k: r for k, r in data.items()
+            if isinstance(r, dict) and r.get("v") == BAD_VERSION and isinstance(r.get("t"), (int, float))
+            and now - r["t"] < BAD_FOR_S}
+
+
+def _bad_adapters() -> set[str]:
+    return set(_bad_records())
+
+
+def mark_bad(adapter: Adapter, why: str = "") -> None:
+    """This adapter's device was lost (Windows reset it) or it could not run the models: the next start
+    uses another adapter, or the processor. ``why``: what to tell the user (``describe_failure``).
+    Forgotten after a week, with an update, or by clear_bad() (Try again)."""
+    if adapter.cpu:
+        return
+    try:
+        path = _bad_file()
+        data = _bad_records()
+        data[adapter.key] = {"t": time.time(), "why": why[:300], "v": BAD_VERSION}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data), encoding="utf-8")
+    except (OSError, ImportError):
+        pass
+
+
+def bad_info() -> list[dict]:
+    """The adapters left alone now, newest first: [{"adapter": name, "why": text, "when": time}]."""
+    return [{"adapter": k.split(" [")[0], "why": r.get("why") or "", "when": r["t"]}
+            for k, r in sorted(_bad_records().items(), key=lambda kv: -kv[1]["t"])]
+
+
+_LOSS_WORDS = ("device_removed", "device removed", "device hung", "device_hung", "device reset", "been suspended",
+               "stopped responding")
+
+
+def device_lost(why: str) -> bool:
+    """Does ``why`` say the GPU device was lost (Windows reset the adapter: DXGI_ERROR_DEVICE_REMOVED / HUNG /
+    RESET / DRIVER_INTERNAL_ERROR)?"""
+    low = why.lower()
+    return bool(re.search(r"887a00(?:05|06|07|20)", low)) or any(s in low for s in _LOSS_WORDS)
+
+
+def describe_failure(why: str) -> str:
+    """What happened to an adapter, in a few plain words after its name ("<name> stopped responding ...")."""
+    low = why.lower()
+    code = re.search(r"887a00(?:05|06|07|20)", low)
+    if "too slow" in low:
+        took = re.search(r"takes? ([0-9.]+) s", low)
+        return "was too slow to be of use" + (f" (a small test took {took.group(1)} s)" if took else "")
+    if "does not compute correctly" in low:
+        return "gave wrong results"
+    if "exit code" in low and ("stopped" in low or "crash" in low):
+        c = re.search(r"exit code (\S+?)\)?\.?$", low.strip())
+        return "crashed the enhancer" + (f" (exit code {c.group(1)})" if c else "")
+    if "did not get ready" in low or "stopped answering" in low:
+        return "hung while the enhancer started"
+    if device_lost(why):
+        return "stopped responding" + (f" (error {code.group(0).upper()})" if code else "")
+    if "887a0004" in low or "not supported on this system" in low:
+        return "does not support the enhancer"
+    if any(s in low for s in ("out of memory", "outofmemory", "failed to allocate", "8007000e")):
+        return "ran out of its own memory"
+    if "directml" in low and ("could not" in low or "did not start" in low):
+        return "could not start the enhancer"
+    one = " ".join(why.split())
+    return f"failed ({one[:90]})" if one else "could not be used"
+
+
+def clear_bad() -> None:
+    try:
+        _bad_file().unlink()
+    except (OSError, ImportError):
+        pass
 
 
 if __name__ == "__main__":

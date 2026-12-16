@@ -367,8 +367,10 @@ class JobManager:
             self._failed(job, "missing_weights", str(e))
         except GpuLost as e:
             # the app restarts the engine and tries this photo once more
-            self.gpu_lost = str(e) or "The graphics card stopped responding"
-            self._failed(job, "gpu_unavailable", f"This PC's graphics card stopped responding ({e}).")
+            self.gpu_lost = str(e) or "The GPU stopped responding"
+            log.error("Job %s: the GPU was lost: %s", job.id, e)
+            self._failed(job, "gpu_unavailable",
+                         "The enhancer stopped working on this PC's hardware. It will start again in a safer mode.")
         except GpuOutOfMemory as e:
             self._failed(job, "gpu_out_of_memory", f"{e}. Try a smaller scale.")
         except MemoryError:

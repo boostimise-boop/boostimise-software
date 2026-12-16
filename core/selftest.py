@@ -79,7 +79,7 @@ def local_engine():
             time.sleep(0.3)
         assert health.get("local") is True, f"unexpected answer {health!r}"
         reason = health.get("reason") or ""
-        assert health["status"] == "ok" or "not downloaded" in reason or "No graphics card" in reason, reason
+        assert health["status"] == "ok" or "not downloaded" in reason or "can't run" in reason, reason
     finally:
         proc.kill()
         proc.wait(10)
@@ -87,6 +87,24 @@ def local_engine():
 
 
 
+
+
+def enhancer_fallback():
+    """What the enhancer tells the user when this PC's graphics hardware fails and it runs on the processor
+    (engine/gpu.py): the plain-words reason, in the neutral wording of the app, and the lost-device test that
+    makes the engine start again one level safer."""
+    from engine import gpu
+
+    lost = "GpuLost: The GPU stopped responding ([ONNXRuntimeError] : 1 : FAIL : 887A0005 The GPU device instance)"
+    assert gpu.device_lost(lost) and not gpu.device_lost("DirectML did not start"), "device_lost is wrong"
+    said = [gpu.describe_failure(w) for w in (
+        lost, "even the small upscaler is too slow on this GPU (a 64 px call takes 0.9 s)",
+        "x does not compute correctly on AMD (gpu: wrong)", "This PC's enhancement engine stopped (exit code 0xc0000005).",
+        "The enhancer took too long to get ready.", "GpuOutOfMemory: DirectML could not create the session: out of memory",
+        "887A0004 The specified device interface or feature level is not supported on this system", "")]
+    assert said[0] == "stopped responding (error 887A0005)", said[0]
+    bad = [t for t in said if not t or any(w in t.lower() for w in ("gpu", "graphics card", "ai model"))]
+    assert not bad, f"empty or not in the app's neutral wording: {bad}"
 
 
 def account_config():
@@ -154,7 +172,7 @@ def online_services():
     assert subscribed, f"Realtime not subscribed within 20 s (states {states}, socket: {error})"
 
 
-CHECKS = [ui_glyphs, local_engine, account_config, account_libs, online_services]
+CHECKS = [ui_glyphs, local_engine, enhancer_fallback, account_config, account_libs, online_services]
 
 
 class _Collect(logging.Handler):

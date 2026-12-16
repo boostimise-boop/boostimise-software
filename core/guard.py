@@ -1,11 +1,11 @@
 """May this copy of Boostimise run? Asked of the server on every start and every few minutes.
 
-The admin panel's "Desktop app" page controls the answer (boostimise/supabase/schema.sql,
-desktop_check_in / desktop_verdict): a minimum version, single blocked versions, one switch that
+The admin panel's "Releases & access" page, tab "Enhancer (Windows)", controls the answer
+(supabase/schema.sql, mobile_check_in / mobile_verdict with platform 'enhancer-windows'): a minimum version, single blocked versions, one switch that
 turns every copy off, and single blocked PCs. While the answer is "no" the window shows the
 update screen (core/gate.py UpdatePage) instead of the tools.
 
-Each check also records this PC (desktop_installs): a hash of the Windows MachineGuid (never the id
+Each check also records this PC (mobile_installs, platform 'enhancer-windows'): a hash of the Windows MachineGuid (never the id
 itself), the computer's name, Windows version, CPU, RAM, GPU, screen, the app version and the
 signed-in user, so the admin panel can list who uses the app on which PCs.
 
@@ -38,6 +38,7 @@ log = logging.getLogger("allinone.guard")
 CHECKING, OK, LOCKED = "checking", "ok", "locked"
 DEFAULT_INTERVAL_MIN = 30
 DEFAULT_GRACE_HOURS = 72
+PLATFORM = "enhancer-windows"
 CLOCK_SLACK = 300  # seconds the PC's clock may be behind the last check before it counts as turned back
 
 
@@ -246,8 +247,12 @@ class Guard(QObject):
     def _ask(self, launch: bool) -> dict:
         if self._machine is None:
             self._machine = machine_id()
-        params = {"p_machine_id": self._machine, "p_version": theme.APP_VERSION,
-                  "p_info": pc_info(self._screen), "p_launch": launch}
+        pc = pc_info(self._screen)
+        # the names mobile_check_in stores: computer name and graphics adapter as device and model
+        info = {**pc, "device_name": pc["hostname"], "model": pc["gpu"], "os_version": pc["os_name"],
+                "install_source": pc["install_kind"]}
+        params = {"p_platform": PLATFORM, "p_device_id": self._machine, "p_version": theme.APP_VERSION,
+                  "p_info": info, "p_launch": launch}
         token = None
         if self.account is not None and self.account.session:
             try:
@@ -255,10 +260,10 @@ class Guard(QObject):
             except Exception:  # noqa: BLE001 - signed out / refresh failed: check in without the user
                 token = None
         try:
-            return supabase.rpc("desktop_check_in", params, token, timeout=20) or {}
+            return supabase.rpc("mobile_check_in", params, token, timeout=20) or {}
         except net.HttpError as e:
             if token and e.status in (401, 403):
-                return supabase.rpc("desktop_check_in", params, None, timeout=20) or {}
+                return supabase.rpc("mobile_check_in", params, None, timeout=20) or {}
             raise
 
     # ---- UI thread -----------------------------------------------------------------------
@@ -277,9 +282,10 @@ class Guard(QObject):
     def _on_failed(self, e: BaseException):
         self.checking = False
         status = getattr(e, "status", 0)
-        if isinstance(e, net.HttpError) and status == 404 and (e.code == "PGRST202" or "desktop_check_in" in (e.message or "")):
-            # the database doesn't have the desktop tables yet (old schema.sql): don't lock anyone out
-            log.warning("desktop_check_in missing - install the latest supabase/schema.sql")
+        missing = isinstance(e, net.HttpError) and status == 404 and (e.code == "PGRST202" or "mobile_check_in" in (e.message or ""))
+        # an older database refuses the platform name (22023) until the latest schema.sql is run
+        if missing or (isinstance(e, net.HttpError) and e.code == "22023"):
+            log.warning("the database is not up to date - install the latest supabase/schema.sql")
             self._apply(OK, {"allowed": True, "reason": "unconfigured"})
             self._timer.start(DEFAULT_INTERVAL_MIN * 60_000)
             return
@@ -298,9 +304,9 @@ class Guard(QObject):
         self._timer.start(60_000)  # offline: try again in a minute
 
     def _from_account_status(self):
-        """get_my_status answers 'desktop' when this version may not run: lock at once."""
+        """get_my_status answers 'mobile' when this version may not run: lock at once."""
         st = getattr(self.account, "status", None)
-        lock = (st.raw.get("desktop") if st and isinstance(st.raw, dict) else None)
+        lock = (st.raw.get("mobile") if st and isinstance(st.raw, dict) else None)
         if isinstance(lock, dict) and lock.get("reason") and self.state != LOCKED:
             self._apply(LOCKED, {**self.verdict, **lock, "allowed": False})
             self._soon.start()  # and fetch the full answer (download link, notes)

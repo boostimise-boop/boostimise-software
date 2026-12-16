@@ -31,6 +31,8 @@ from .api import EnhanceSettings
 
 log = logging.getLogger("allinone.enhancer")
 
+MAX_RETRIES = 3         # a photo the enhancer could not finish goes back in line this often: the engine may have
+                        # to start again on another backend (another adapter, then the processor) first
 MAX_ACTIVE = 2          # jobs kept on the server at once (1 processing + 1 queued keeps the GPU busy)
 POLL_MS = 600
 ACTIVE = ("uploading", "queued", "processing")
@@ -69,7 +71,7 @@ class QueueItem:
     started_at: float = field(default_factory=time.time)
     record_id: str | None = None   # quota record of the current run (None when not tracked)
     temp: bool = False             # a pasted image saved by us: deleted with the item
-    retried: bool = False          # this PC's GPU could not finish it once: the next failure is final
+    retried: int = 0               # times the enhancer could not finish it and it went back in line (MAX_RETRIES)
     keep_record: str | None = None  # a quota record the next run goes on (instead of a new one)
 
 
@@ -227,15 +229,15 @@ class EnhanceQueue(QObject):
     def _run_again(self, it: QueueItem, why: str | None):
         """This PC's GPU could not finish ``it`` for a reason of its own: back in line once more, on
         the same quota record (one photo, one enhancement); the second time it fails."""
-        why = why or "this PC's GPU could not finish it"
-        if it.retried:
+        why = why or "the enhancer could not finish it"
+        if it.retried >= MAX_RETRIES:
             self._settle(it.record_id, status="failed", error=why)
             self._patch(it.id, status="failed", stage="failed", error=why)
             W.toast.error(f"{it.name}: {why}")
             return
         log.info("%s: %s - enhancing it again", it.name, why)
         self._patch(it.id, status="waiting", stage="waiting", progress=0.0, upload=0.0, job_id=None, job=None,
-                    error=None, retried=True, keep_record=it.record_id, record_id=None)
+                    error=None, retried=it.retried + 1, keep_record=it.record_id, record_id=None)
 
     def _fail_waiting(self, problem: str):
         """This PC's GPU can't enhance photos (no usable graphics card, it failed, the models could
@@ -448,7 +450,7 @@ class EnhanceQueue(QObject):
             it.settings = replace(settings)
             it.status, it.stage, it.progress, it.upload = "waiting", "waiting", 0.0, 0.0
             it.job_id, it.job, it.error, it.record_id = None, None, None, None
-            it.retried, it.keep_record = False, None
+            it.retried, it.keep_record = 0, None
         self.changed.emit()
         self.pump()
 

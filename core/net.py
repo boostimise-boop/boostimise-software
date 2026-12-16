@@ -85,7 +85,20 @@ def _error_from(status: int, data: bytes) -> HttpError:
 
 # ---- connections -----------------------------------------------------------------------------
 _local = threading.local()
-_ssl = ssl.create_default_context()
+def ssl_context() -> ssl.SSLContext:
+    """The system's trusted certificates plus the bundled Mozilla list (certifi): a PC whose Windows is
+    missing a current root certificate (an old install, an unfinished update) still verifies GitHub and
+    Supabase. Verification stays on."""
+    ctx = ssl.create_default_context()
+    try:
+        import certifi
+        ctx.load_verify_locations(cafile=certifi.where())
+    except Exception:  # noqa: BLE001 - the system's certificates alone are still fine
+        pass
+    return ctx
+
+
+_ssl = ssl_context()
 _RETRYABLE = (http.client.RemoteDisconnected, ConnectionResetError, ConnectionAbortedError, BrokenPipeError,
               http.client.BadStatusLine, ssl.SSLEOFError)
 

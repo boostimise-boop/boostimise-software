@@ -308,6 +308,10 @@ class EnhancementPipeline:
         report_progress("upscaling")
         t0 = time.perf_counter()
         variant = pick_variant(plan.sr_model, scale)
+        if self.sr.rt.substitute(variant.key) != variant.key:
+            # on the processor (or a GPU too slow for it) the RRDB models take many minutes a photo, or hang
+            # the GPU: the compact model does the work
+            variant = VARIANTS[self.sr.rt.substitute(variant.key)]
         sr_out, tstats, mm = self.sr.upscale(rgb, variant, scale, denoise=plan.denoise,
                                              progress=lambda f: report_progress("upscaling", f), cancelled=cancelled)
         timings["upscaling"] = time.perf_counter() - t0

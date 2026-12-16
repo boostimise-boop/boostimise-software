@@ -11,6 +11,7 @@ realesrgan-anime      RRDBNet 6 blocks, x4 - illustrations / anime / line art
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,20 @@ from engine.tiling import CancelFn, ProgressFn, TiledRunner, TileRunStats, TileS
 
 log = logging.getLogger(__name__)
 MB = 1024 * 1024
+# How long one tile call should take (and may take at most) on the GPU. Windows resets a GPU that does not answer
+# for ~2 s, which is about one *step* of a call (the biggest convolution), a small part of the call: a call of
+# a few seconds is safe where the GPU is not very slow. On the processor a call may be longer; the limit keeps
+# the progress bar moving.
+def _env_seconds(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+
+# BOOSTIMISE_ENGINE_CALL_S: the call length the GPU tiles aim for (0 = size tiles by memory only)
+GPU_CALL_S = _env_seconds("BOOSTIMISE_ENGINE_CALL_S", 3.0)
+GPU_HARD_S, CPU_CALL_S = GPU_CALL_S * 1.7, 8.0
 
 
 @dataclass(frozen=True)
@@ -115,8 +130,14 @@ class RealESRGANUpscaler:
             return self.rt.run(mm.session, {"input": x}, need=int(bpp * x.shape[2] * x.shape[3]))[0]
 
         # half of what the engine may use now is for one tile's working memory (models take the rest)
+        name = variant.key
+        cpu = self.rt.cpu
         runner = TiledRunner(forward, model_scale=mm.scale, arch=mm.arch, budget_bytes=self.rt.limit() * 0.5,
-                             settings=TileSettings(), multiple_of=mm.multiple_of, device=f"gpu:{self.rt.device_id}")
+                             settings=TileSettings(), multiple_of=mm.multiple_of,
+                             device="cpu" if cpu else f"gpu:{self.rt.device_id}",
+                             speed=lambda: self.rt.speed_fit(name),
+                             note=lambda dt, px: self.rt.note_call(name, dt, px),
+                             target_s=CPU_CALL_S if cpu else GPU_CALL_S, hard_s=0.0 if cpu else GPU_HARD_S)
         out, stats = runner.run(rgb, out_scale=out_scale, progress=progress, cancelled=cancelled)
         stats.half = mm.half
         log.info("SR %s %dx%d -> %dx%d tile=%dx%d tiles=%d oom_retries=%d %.2fs", mm.key, rgb.shape[1], rgb.shape[0],

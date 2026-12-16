@@ -54,12 +54,19 @@ class Quota:
     used: int
     remaining: int | None      # None = unlimited
     resets_at: str
+    period: str = "day"        # "subscription": the images of the whole subscription
+    renew: bool = False        # a subscription is needed before anything can be enhanced
+
+    @property
+    def left_label(self) -> str:
+        return "left in your plan" if self.period == "subscription" else "left today"
 
 
 def to_quota(q: dict | None) -> Quota | None:
     if not q or not q.get("kind"):
         return None
-    return Quota(q["kind"], q.get("limit"), int(q.get("used") or 0), q.get("remaining"), q.get("resets_at") or "")
+    return Quota(q["kind"], q.get("limit"), int(q.get("used") or 0), q.get("remaining"), q.get("resets_at") or "",
+                 q.get("period") or "day", bool(q.get("renew")))
 
 
 @dataclass
@@ -674,8 +681,8 @@ class Account(QObject):
 
     def reserve_enhancement(self, file_name: str, file_size: int, mode: str, scale: int,
                             width: int | None, height: int | None) -> dict:
-        """Take one enhancement from today's quota. Network / database problems never block the
-        user (the enhancement just isn't recorded); only an explicit "no" from the database does.
+        """Take one enhancement from today's quota. Without the server only accounts with no limit
+        go on (unrecorded); a limit, a block or an ended subscription can't be checked offline.
         Returns {"ok": True, "id", "quota"} or {"ok": False, "code", "message", "quota"}."""
         try:
             data = self.rpc("reserve_my_enhancement", {
@@ -684,18 +691,38 @@ class Account(QObject):
                 "p_device_type": "desktop"})
         except Exception as e:  # noqa: BLE001
             log.warning("quota check unavailable: %s", e)
-            return {"ok": True, "id": None, "quota": None}
+            if self._may_enhance_offline():
+                return {"ok": True, "id": None, "quota": None}
+            return {"ok": False, "code": "offline", "message": "Connect this PC to the internet to enhance photos.",
+                    "quota": None}
         data = data or {}
         if data.get("allowed"):
             return {"ok": True, "id": data.get("id"), "quota": to_quota(data)}
         reason = data.get("reason")
         code = reason if reason in ("blocked", "onboarding", "update_required") else "limit"
         message = ((data.get("message") or "Please update Boostimise.") if code == "update_required"
-                   else "Your account has been suspended." if code == "blocked"
+                   else (data.get("message") or "Your account has been suspended.") if code == "blocked"
+                   else data["message"] if data.get("renew") and data.get("message")
                    else "Add your mobile number to continue." if code == "onboarding"
                    else "You've reached today's limit for your plan." if data.get("kind") == "user"
                    else f"You've used all {data.get('limit') or ''} free enhancements for today.")
         return {"ok": False, "code": code, "message": message, "quota": to_quota(data)}
+
+    def _may_enhance_offline(self) -> bool:
+        st = self.status
+        q = st.quota if st else None
+        if q is None:
+            return True  # the account database isn't set up
+        if q.remaining is not None or q.renew:
+            return False
+        ends = (st.plan or {}).get("expires_at")
+        if ends:
+            from datetime import datetime, timezone
+            try:
+                return datetime.fromisoformat(ends.replace("Z", "+00:00")) > datetime.now(timezone.utc)
+            except (ValueError, TypeError):
+                pass
+        return True
 
     def finish_enhancement(self, record_id: str, status: str | None = None, job_id: str | None = None,
                            output_width: int | None = None, output_height: int | None = None,

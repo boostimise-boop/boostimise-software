@@ -26,7 +26,7 @@ class AuthRejected(Exception):
 def headers(token: str | None = None) -> dict[str, str]:
     # A publishable key (sb_publishable_...) is not a JWT: it goes in `apikey` only; the
     # Authorization header carries the user's session when there is one.
-    h = {"apikey": SUPABASE_KEY, "X-Client-Info": f"boostimise-desktop/{theme.APP_VERSION}"}
+    h = {"apikey": SUPABASE_KEY, "X-Client-Info": f"boostimise-enhancer-windows/{theme.APP_VERSION}"}
     if token:
         h["Authorization"] = f"Bearer {token}"
     elif not SUPABASE_KEY.startswith("sb_"):

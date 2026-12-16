@@ -5,7 +5,7 @@ from __future__ import annotations
 import html
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QSizePolicy
+from PySide6.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
 
 from core import local_gpu
 from core import webui as W
@@ -55,7 +55,8 @@ class GpuStatus(W.Box):
 
     def _on_link(self, key: str):
         g = self.gpu
-        {"download": g.download, "cancel": g.cancel_download, "retry": g.retry}.get(key, lambda: None)()
+        {"download": g.download, "cancel": g.cancel_download, "retry": g.retry,
+         "faster": g.try_faster, "details": g.open_details}.get(key, lambda: None)()
 
     def refresh(self):
         g = self.gpu
@@ -65,45 +66,51 @@ class GpuStatus(W.Box):
         icon, color, spin, bar = "cpu", W.PRIMARY, False, None
         if st == "ready":
             icon, color = "zap", W.EMERALD
-            title = "Enhancing on this PC's GPU"
-            detail = f"{name + ' · ' if name else ''}photos stay on this PC"
+            if g.on_cpu:
+                title = "Enhancer ready (compatibility mode)"
+                detail = "Photos take longer on this PC · they stay on this PC"
+                if g.cpu_note:
+                    detail += (f"<br>Faster mode is off: {html.escape(g.cpu_note)} · "
+                               f"{_link('faster', 'Try faster mode again')} · {_link('details', 'Details')}")
+            else:
+                title = "Enhancer ready"
+                detail = f"{name + ' · ' if name else ''}photos stay on this PC"
         elif st == "starting":
             spin = True
-            title = "Starting this PC's GPU…"
+            title = "Starting the enhancer…"
             detail = (f"{reason} · photos wait until it is ready." if reason
                       else "Photos wait until it is ready.")
         elif st == "downloading" and g.stage == "check":
             spin = True
-            title = "Checking the AI models…"
-            detail = "Almost ready: this PC's GPU starts next."
+            title = "Checking the necessary files…"
+            detail = "Almost ready."
         elif st == "downloading":
             icon = "download"
             done, total = g.progress
             pct = int(done * 100 / total) if total else 0
-            title = "Downloading the AI models for this PC's GPU"
+            title = "Downloading the necessary files"
             detail = (f"{pct}% · {_mb(done)} of {_mb(total)}{_eta(g.eta_s)} · photos wait until it is done · "
                       f"{_link('cancel', 'Cancel')}")
             bar = done / total if total else 0
         elif st == "needs_models":
-            title = "Photos are enhanced on this PC's GPU"
-            detail = (f"{name or 'This PC’s graphics card'} enhances your photos after a one-time "
-                      f"{_mb(g.models.PACK_SIZE)} download of the AI models. It starts by itself when you enhance "
-                      f"a photo · {_link('download', 'Download now')}")
+            title = "Photos are enhanced on this PC"
+            detail = (f"Photos are enhanced after a one-time {_mb(g.models.PACK_SIZE)} download of the necessary "
+                      f"files. It starts by itself when you enhance a photo · {_link('download', 'Download now')}")
         elif st == "failed":
             icon, color = "triangle-alert", W.AMBER_600
-            title = "The AI model download stopped"
+            title = "The download of the necessary files stopped"
             detail = f"{reason} Photos can't be enhanced until it finishes · {_link('retry', 'Try again')}"
         elif st == "unavailable":
             icon, color = "triangle-alert", W.AMBER_600
-            title = "This PC's GPU can't enhance photos right now"
-            detail = f"{reason} · {_link('retry', 'Try again')}"
+            title = "The enhancer can't run right now"
+            detail = f"{reason} · {_link('retry', 'Try again')} · {_link('details', 'Details')}"
         elif st == "no_gpu":
             icon, color = "triangle-alert", W.AMBER_600
-            title = "Photo enhancement needs a graphics card"
-            detail = "This PC has no graphics card that can run the AI models (DirectX 12 is needed)."
+            title = "The enhancer can't run on this PC"
+            detail = ""
         else:  # unknown
             spin = True
-            title = "Looking at this PC's GPU…"
+            title = "Getting ready…"
             detail = ""
         self.setVisible(g.supported)
         self.icon.set(icon, color)
@@ -115,3 +122,82 @@ class GpuStatus(W.Box):
         self.bar.setVisible(bar is not None)
         if bar is not None:
             self.bar.set(bar)
+
+
+class SetupPage(QWidget):
+    """First-run screen: the necessary files install first, then the enhancer opens. It stays up until
+    this PC's GPU is ready; a failure shows the reason and a Try again button."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.gpu = local_gpu.get()
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 24, 24, 24)
+        lay.addStretch(1)
+        card = W.Box(radius=22, bg=W.CARD, border=W.BORDER, padding=(32, 28, 32, 28), spacing=12)
+        card.setMaximumWidth(560)
+        self.icon = W.Icon("download", W.PRIMARY, 34)
+        self.spinner = W.Spinner(30)
+        self.title = W.label("", 20, 700, align=Qt.AlignCenter, wrap=True)
+        self.step = W.label("", 13, 400, W.MUTED_FG, align=Qt.AlignCenter, wrap=True)
+        self.bar = W.Bar(8)
+        self.note = W.label("", 12, 400, W.MUTED_FG, align=Qt.AlignCenter, wrap=True)
+        self.button = W.Button("Try again", variant="default", size="lg")
+        self.button.clicked.connect(self._retry)
+        card.add(W.h_row(self.icon, self.spinner, spacing=0, stretch_at=None))
+        card.add(self.title)
+        card.add(self.step)
+        card.add(self.bar)
+        card.add(self.note)
+        card.add(self.button)
+        row = W.h_row(card, spacing=0)
+        lay.addLayout(row)
+        lay.addStretch(1)
+        self.gpu.changed.connect(self.refresh)
+        self.refresh()
+
+    def _retry(self):
+        g = self.gpu
+        (g.retry if g.state in ("failed", "unavailable") else g.download)()
+
+    def refresh(self):
+        g = self.gpu
+        st = g.state
+        spin, bar, button = False, None, False
+        note = "One-time setup. Your photos stay on this PC."
+        if st == "downloading" and g.stage != "check":
+            done, total = g.progress
+            pct = int(done * 100 / total) if total else 0
+            title = "Installing the necessary files"
+            step = f"{pct}% · {_mb(done)} of {_mb(total)}{_eta(g.eta_s)}"
+            bar = done / total if total else 0
+            note += " Keep the internet on; it continues where it stopped if it is interrupted."
+        elif st == "downloading":
+            spin, title, step = True, "Checking the necessary files…", "Almost done."
+        elif st == "failed":
+            title = "The necessary files could not be installed"
+            step = (g.reason or "The download stopped.") + " Check the internet connection."
+            button = True
+        elif st == "unavailable":
+            title = "The enhancer could not start"
+            step, button = g.reason or "", True
+        elif st == "no_gpu":
+            title = "This PC can't run the enhancer"
+            step = g.reason or ""
+            note = ""
+        else:   # unknown, needs_models, starting
+            spin = True
+            title = "Getting the enhancer ready…"
+            step = g.reason or "Setting up this tool."
+        self.icon.set("triangle-alert" if button or st == "no_gpu" else "download",
+                      W.AMBER_600 if button or st == "no_gpu" else W.PRIMARY)
+        self.icon.setVisible(not spin)
+        self.spinner.setVisible(spin)
+        self.title.setText(title)
+        self.step.setText(step)
+        self.note.setText(note)
+        self.note.setVisible(bool(note))
+        self.bar.setVisible(bar is not None)
+        if bar is not None:
+            self.bar.set(bar)
+        self.button.setVisible(button)

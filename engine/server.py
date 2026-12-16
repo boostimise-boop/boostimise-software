@@ -67,6 +67,7 @@ class Engine:
         self.pipeline = None
         self.manifest: dict | None = None
         self.jobs = None
+        self.retry = False          # unavailable, but another backend (adapter / the processor) is left to try
         self.started = time.time()
 
     def start(self) -> None:
@@ -81,13 +82,11 @@ class Engine:
             from engine import gpu, models
 
             self.adapter = gpu.best_adapter()
-            if self.adapter is None:
-                return self._unavailable("No graphics card (DirectX 12) was found.")
-            log.info("GPU: %s (driver %s, %d MB own memory, %d MB shared, budget %d MB)", self.adapter.name,
-                     self.adapter.driver, self.adapter.dedicated_mb, self.adapter.shared_mb,
-                     self.adapter.memory_budget_mb)
+            ad = self.adapter
+            log.info("Backend: %s (driver %s, %d MB own memory, %d MB shared, budget %d MB)", ad.name,
+                     ad.driver or "-", ad.dedicated_mb, ad.shared_mb, ad.memory_budget_mb)
             if not models.installed():
-                return self._unavailable("The AI models are not downloaded yet.")
+                return self._unavailable("The necessary files are not downloaded yet.")
             self.manifest = models.read_manifest()
 
             from engine.jobs import JobManager
@@ -95,13 +94,13 @@ class Engine:
             from engine.runtime import Runtime
             from engine.verify import SelfTest
 
-            self.runtime = Runtime(self.adapter, checker=SelfTest(models.MODELS_DIR, self.manifest),
+            self.runtime = Runtime(ad, checker=SelfTest(models.MODELS_DIR, self.manifest),
                                    checks_file=models.ENGINE_DIR / "gpu_checks.json",
                                    pack_id=(models.PACK_SHA256 or self.manifest.get("created", ""))[:12],
                                    prepare_cmd=self_command() + ["--engine-prepare"],
                                    prepared_file=models.ENGINE_DIR / "gpu_prepared.json")
             self.pipeline = EnhancementPipeline(self.runtime, models.MODELS_DIR, self.manifest)
-            self.jobs = JobManager(self.root, lambda: self.pipeline, f"gpu:{self.adapter.index}")
+            self.jobs = JobManager(self.root, lambda: self.pipeline, "cpu" if ad.cpu else f"gpu:{ad.index}")
             self.jobs.on_idle = self._idle
             self.jobs.start()
             warm = ["retinaface", "realesrgan-x2plus"]     # the models most photos need, loaded ahead
@@ -111,25 +110,81 @@ class Engine:
             # processes (engine/runtime.py). A process sees only the compiled code that was in the
             # driver's cache when it first used the GPU, so this must come first.
             self._prepare_all(["realesr-general-x4v3"] + warm + rest)
-            # proves DirectML runs on this GPU (and computes right): the small general model + its denoise blend
+            # proves the backend runs here (and computes right): the small general model + its denoise blend
             t0 = time.perf_counter()
             self._load("realesr-general-x4v3")
+            self._check_lost()
+            # first start on this adapter / driver: every model is tested once. That happens now, before
+            # any photo is taken, so a backend that cannot run them is given up here (and the next one
+            # tried) instead of in front of the user's photos. The processor loads each model when it
+            # is needed: testing all of them would take minutes.
+            first_time = [] if ad.cpu else self.runtime.unchecked(warm + rest)
+            if first_time:
+                tests = warm + [k for k in rest if k in first_time]
+                for n, key in enumerate(tests, 1):
+                    self.reason = f"Testing the enhancer on this PC ({n} of {len(tests)}), only the first time"
+                    try:
+                        self._load(key)
+                    except Exception as e:  # noqa: BLE001 - a face model may fall back; a lost device may not
+                        # a model that does not fit in this GPU's memory is left for the jobs to deal with; a lost
+                        # device, or a model that computes wrongly, ends this backend
+                        if self.runtime.lost or e.__class__.__name__ in ("GpuLost", "GpuUnreliable"):
+                            raise
+                        log.warning("Preparing %s failed: %s", key, e)
+                    self._check_lost()
+                self.reason = None
             self.state = "ready"
-            log.info("Engine ready in %.1fs (DirectML on %s)", time.time() - self.started, self.adapter.name)
-            # first start on this GPU / driver: every model once, so every model's self-test result is known
-            first_time = self.runtime.unchecked(warm + rest)
-            for key in warm + [k for k in rest if k in first_time]:
-                if self.state != "ready":
-                    break
-                try:
-                    self._load(key)
-                except Exception as e:  # noqa: BLE001 - a face model may fall back; an upscaler makes us unavailable
-                    log.warning("Preparing %s failed: %s", key, e)
+            log.info("Engine ready in %.1fs (%s)", time.time() - self.started,
+                     "on the processor" if ad.cpu else f"DirectML on {ad.name}")
+            if not first_time and not ad.cpu:
+                for key in warm:
+                    if self.state != "ready":
+                        break
+                    try:
+                        self._load(key)
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("Preparing %s failed: %s", key, e)
             log.info("Warm-up done in %.1fs%s", time.perf_counter() - t0,
-                     f" (first start on this GPU: prepared {', '.join(first_time)})" if first_time else "")
+                     f" (first start on this adapter: tested {', '.join(first_time)})" if first_time else "")
         except Exception as e:  # noqa: BLE001
             log.exception("Engine start failed")
-            self._unavailable(f"The graphics card could not run the AI models ({type(e).__name__}: {e}).")
+            self._backend_failed(f"{type(e).__name__}: {e}", technical=not self._hardware_error(e),
+                                 exhausted=bool(getattr(e, "levels_exhausted", False)))
+
+    @staticmethod
+    def _hardware_error(e: BaseException) -> bool:
+        """An error of the adapter / driver (worth trying another backend), not of the files or the disk."""
+        return (e.__class__.__name__ in ("GpuLost", "GpuUnreliable", "GpuOutOfMemory")
+                or (isinstance(e, RuntimeError) and not isinstance(e, (FileNotFoundError, MemoryError))))
+
+    def _check_lost(self) -> None:
+        lost = self.runtime and self.runtime.lost
+        if lost:
+            from engine.runtime import GpuLost
+
+            raise GpuLost(lost)
+
+    def _backend_failed(self, why: str, technical: bool = False, exhausted: bool = False) -> None:
+        """This backend can't run the models. When the GPU device was lost, the app starts the engine again one
+        level safer (``Runtime.step_down``: the driver's own kernels lose it on some drivers); else - or when the
+        safest level lost it too (``exhausted``) - the adapter is remembered as bad (``gpu.mark_bad``) and the app
+        starts the engine again (``retry``): it then runs on another adapter, finally on the processor."""
+        from engine import gpu
+
+        ad = self.adapter
+        self.state = "unavailable"
+        self.retry = bool(ad is not None and not ad.cpu and not technical)
+        outcome = "no backend left"
+        if self.retry:
+            self.reason = "The enhancer stopped working on this PC's hardware. It will start again in a safer mode."
+            if not exhausted and gpu.device_lost(why) and self.runtime is not None and self.runtime.step_down():
+                outcome = "the same backend is tried again at a safer level"
+            else:
+                gpu.mark_bad(ad, gpu.describe_failure(why))
+                outcome = "another backend will be tried"
+        else:
+            self.reason = f"The enhancer could not start on this PC ({why})."
+        log.warning("Backend %s failed: %s (%s)", ad.name if ad else "?", why, outcome)
 
     def _prepare_all(self, keys: list[str]) -> None:
         """The helper-process compile of every model not prepared yet for this program + GPU + driver
@@ -142,7 +197,7 @@ class Engine:
             return
         t0 = time.perf_counter()
         for n, key in enumerate(todo, 1):
-            self.reason = f"Preparing the AI models for this graphics card ({n} of {len(todo)}), only the first time"
+            self.reason = f"Preparing the necessary files for this tool ({n} of {len(todo)}), only the first time"
             self.runtime.prepare(files[key], self.runtime.level_of(key))
         self.reason = None
         log.info("Prepared %d model(s) in %.1fs", len(todo), time.perf_counter() - t0)
@@ -162,7 +217,7 @@ class Engine:
         if self.state == "ready":
             lost = (self.runtime and self.runtime.lost) or (self.jobs and self.jobs.gpu_lost)
             if lost:
-                self.state, self.reason = "unavailable", f"The graphics card stopped working: {lost}"
+                self._backend_failed(str(lost))
         return {"ready": "ok"}.get(self.state, self.state)
 
     def require_ready(self) -> None:
@@ -609,7 +664,9 @@ class Handler(BaseHTTPRequestHandler):
             "local": True,
             "pid": os.getpid(),
             "gpu": ad.name if ad else None,
-            "devices": [f"gpu:{ad.index}"] if ad else [],
+            "device": ("cpu" if ad.cpu else "gpu") if ad else None,
+            "retry": bool(e.retry and st == "unavailable"),
+            "devices": ([("cpu" if ad.cpu else f"gpu:{ad.index}")] if ad else []),
             "cuda": False,
             "workers_alive": bool(jobs and jobs._worker.is_alive()),
             "queue": {"waiting": jobs.waiting() if jobs else 0, **(jobs.counts() if jobs else {})},

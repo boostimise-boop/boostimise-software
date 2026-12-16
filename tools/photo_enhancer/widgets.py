@@ -710,7 +710,7 @@ class ProcessingCard(QFrame):
             headline = f"Waiting in queue (#{queue_position})..." if queue_position and queue_position > 1 else "Starting..."
         elif stage == "waiting":
             from core import local_gpu
-            headline = ("Waiting for this PC's GPU to get ready..." if not local_gpu.base()
+            headline = ("Waiting for the enhancer to get ready..." if not local_gpu.base()
                         else f"Waiting for {queue_position} photo{'' if queue_position == 1 else 's'} ahead..."
                         if queue_position and queue_position > 0 else "Waiting...")
         elif stage == "saving":
@@ -958,7 +958,7 @@ def result_details(result: dict, local: bool = False) -> QWidget:
              + (f" ({b['face_model']})" if b.get("face_model") else "")) if b.get("faces_detected") else "none detected"
     rows = [("gauge", "Resolution", f"{b.get('input')} → {b.get('output')}"), ("scan-face", "Faces", faces),
             ("timer", "Time", f"{b.get('total_seconds', 0):.1f} s"),
-            ("cpu" if local else "cloud", "Where", "This PC's GPU" if local else "Online server")]
+            ("cpu" if local else "cloud", "Where", "This PC" if local else "Online server")]
     for icon, key, val in rows:
         k = W.label(key, 14, 400, W.MUTED_FG)
         k.setFixedWidth(80)

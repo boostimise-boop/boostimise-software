@@ -30,7 +30,7 @@ from core.paths import data_dir
 
 from . import api
 from .api import DEFAULT_SETTINGS, EnhanceSettings
-from .gpu_status import GpuStatus
+from .gpu_status import GpuStatus, SetupPage
 from .queue import EnhanceQueue, QueueItem, is_active, is_finished, is_startable
 from .widgets import (
     AnalysisPanel, CompareToolbar, CompareView, Dropzone, EnhancementControls, PhotoBox, ThumbStrip, mip_levels,
@@ -43,8 +43,7 @@ NARROW_BELOW = 900   # page width under which the settings go below the photo
 FEATURES = [("maximize-2", "AI Upscale 2× / 4×", "AI super-resolution with seamless tiling for photos up to 6000×4000."),
             ("scan-face", "Face restoration", "AI face restoration for faces that need it - identity-preserving, never over-processed."),
             ("history", "Photo restoration", "Blur, noise, JPEG artifacts, faded colours and low resolution fixed automatically."),
-            ("shield-check", "Private & local", "Runs on your PC's own GPU when it can, otherwise on our GPU "
-                                                "servers. Uploads are deleted after processing.")]
+            ("shield-check", "Private & local", "Photos are enhanced on your own PC and never leave it.")]
 MODES = [("sparkles", "Auto", "Analyze the photo and choose the pipeline automatically"),
          ("scan-face", "Face Enhance", "Prioritise AI face restoration"),
          ("history", "Photo Restore", "Old, blurry, noisy, scanned or heavily compressed photos"),
@@ -143,8 +142,11 @@ class PhotoEnhancerPage(QWidget):
         root.addWidget(self.root, 1)
         self.landing = self._build_landing()
         self.workspace = self._build_workspace()
+        self.setup = SetupPage()
         self.root.addWidget(self.landing)
         self.root.addWidget(self.workspace)
+        self.root.addWidget(self.setup)
+        self._setup_done = not self.gpu.supported
 
         self.q.changed.connect(self.refresh)
         self.q.item_changed.connect(self._on_item_changed)
@@ -156,6 +158,9 @@ class PhotoEnhancerPage(QWidget):
         self.check_health()
         self.health_timer.start()
         self._on_account()
+        if not self._setup_done:
+            self.root.setCurrentWidget(self.setup)
+            self.gpu.use()   # first run: install the necessary files now, not at the first photo
 
     # ---- building ------------------------------------------------------------------------
     def _build_landing(self) -> QWidget:
@@ -424,6 +429,8 @@ class PhotoEnhancerPage(QWidget):
         elif code == "update_required":
             from core import guard
             guard.get().check()  # the server refused this version: the update screen takes over
+        elif code == "offline":
+            W.toast.warning(_message)
         else:
             self.show_limit(code)
 
@@ -454,6 +461,8 @@ class PhotoEnhancerPage(QWidget):
 
     def _on_gpu(self):
         """This PC's GPU got ready (or stopped)."""
+        if self.gpu.state == "ready" and not self._setup_done:
+            self._setup_done = True      # the setup screen gives way to the enhancer
         if self.gpu.state == "ready":
             self.check_health()
             sel = self.selected
@@ -488,7 +497,7 @@ class PhotoEnhancerPage(QWidget):
             if len(ok) > slots:
                 skipped = len(ok) - slots
                 ok = ok[:slots]
-                W.toast.warning(f"Only {slots} more photo{'' if slots == 1 else 's'} can be enhanced today - {skipped} skipped")
+                W.toast.warning(f"Only {slots} more photo{'' if slots == 1 else 's'} can be enhanced {'with your plan' if q.period == 'subscription' else 'today'} - {skipped} skipped")
         had_selection = self.selected is not None  # before adding: the first photo becomes the selected one
         ids = self.q.add([p for p, _ in ok], self.settings, temp=temp, names=[n for _, n in ok])
         if not had_selection or len(ok) == 1:
@@ -675,6 +684,9 @@ class PhotoEnhancerPage(QWidget):
         if busy != self._busy:
             self._busy = busy
             self.busy_changed.emit(busy)
+        if not self._setup_done:
+            self.root.setCurrentWidget(self.setup)   # the necessary files install first
+            return
         if sel is None:
             self.root.setCurrentWidget(self.landing)
             self._shown_view = None
