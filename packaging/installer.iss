@@ -3,7 +3,7 @@
 ;
 ; By default it installs for the current user only (%LOCALAPPDATA%\Programs\Boostimise), so no
 ; administrator password is needed; the first page lets an administrator install for everyone.
-; Settings, the sign-in and the downloaded AI models are in %LOCALAPPDATA%\BoostimiseEnhancer and
+; Settings and the sign-in are in %LOCALAPPDATA%\BoostimiseEnhancer and
 ; survive updates and uninstalling.
 
 #ifndef AppName

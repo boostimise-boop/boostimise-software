@@ -16,10 +16,6 @@ tool_modules = [".".join(p.relative_to(ROOT).with_suffix("").parts).removesuffix
                 for p in (ROOT / "tools").rglob("*.py")] + ["core.selftest"]
 # Phone-number metadata is loaded per country at run time (the mobile-number form).
 phone_modules = collect_submodules("phonenumbers")
-# The local engine (<name>.exe --engine): its modules import each other inside functions. ONNX
-# Runtime's DLLs, DirectML.dll among them, come with PyInstaller's onnxruntime hook.
-engine_modules = collect_submodules("engine")
-
 a = Analysis(
     [str(ROOT / "app.py")],
     pathex=[str(ROOT)],
@@ -30,9 +26,11 @@ a = Analysis(
         (str(ROOT / "assets" / "*.svg"), "assets"),  # the style sheet's glyphs
         (str(ROOT / "assets" / "flags" / "*.svg"), "assets/flags"),  # country flags of the mobile-number form
     ],
-    hiddenimports=tool_modules + phone_modules + engine_modules + ["PySide6.QtWebSockets", "certifi"],
+    hiddenimports=tool_modules + phone_modules + ["PySide6.QtWebSockets", "certifi"],
     excludes=["tkinter", "matplotlib", "IPython", "pytest", "torch", "tensorflow", "paddle", "jax", "openvino",
-              "playwright", "anthropic", "rapidocr_onnxruntime"],
+              "playwright", "anthropic", "rapidocr_onnxruntime",
+              # photos are enhanced on the server: the engine/ folder is only for run_gpu.py, from source
+              "engine", "onnxruntime", "cv2", "numpy"],
     noarchive=False,
 )
 # ~50 MB nobody uses: OpenCV's video decoder and Qt's software OpenGL (the window is plain widgets).

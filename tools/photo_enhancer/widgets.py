@@ -709,8 +709,8 @@ class ProcessingCard(QFrame):
         elif stage == "queued":
             headline = f"Waiting in queue (#{queue_position})..." if queue_position and queue_position > 1 else "Starting..."
         elif stage == "waiting":
-            from core import local_gpu
-            headline = ("Waiting for the enhancer to get ready..." if not local_gpu.base()
+            from core import server
+            headline = ("Connecting to the server..." if not server.base()
                         else f"Waiting for {queue_position} photo{'' if queue_position == 1 else 's'} ahead..."
                         if queue_position and queue_position > 0 else "Waiting...")
         elif stage == "saving":

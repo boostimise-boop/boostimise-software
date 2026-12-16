@@ -1,7 +1,7 @@
 """Boostimise Enhancer - the AI Photo Enhancer as a program of its own.
 
-Photos are enhanced on this PC's own graphics card (the engine/ package, ONNX Runtime with
-DirectML); there is no online enhancement server. One window with a sidebar: the Photo Enhancer
+Photos are enhanced by the Boostimise enhancement server (core/server.py); the installed program
+contains no engine. One window with a sidebar: the Photo Enhancer
 and the account's Dashboard and Plans. Used signed in with Google (core/account.py, core/gate.py);
 every enhancement counts on the daily quota like in Boostimise and on the website.
 
@@ -18,7 +18,8 @@ import traceback
 from pathlib import Path
 
 if __name__ == "__main__" and sys.argv[1:2] == ["--engine"]:
-    # the local enhancement engine (engine/server.py), started by core/local_gpu.py: no window, no Qt
+    # Not used by this program: the server (boostimise-backend/run_gpu.py) runs engine/ from this
+    # folder, and the engine starts its helpers through app.py. Left out of the installed program.
     from engine.server import main as engine_main
 
     sys.exit(engine_main(sys.argv[2:]))
@@ -74,8 +75,7 @@ def install_error_hooks():
 
 
 def already_running() -> bool:
-    """Only one copy may run (two engines would share one graphics card). A second start asks the
-    first one to come to the front."""
+    """Only one copy may run. A second start asks the first one to come to the front."""
     sock = QLocalSocket()
     sock.connectToServer(INSTANCE_KEY)
     if sock.waitForConnected(400):

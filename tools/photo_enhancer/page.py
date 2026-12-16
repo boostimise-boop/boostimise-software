@@ -1,11 +1,10 @@
 """AI Photo Enhancer - the website's home page (app/HomeView.tsx) as a tool: the landing view
 until photos are added, then the workspace (queue, before / after viewer, AI analysis, settings).
 
-Photos are enhanced only on this PC's own GPU (core/local_gpu.py: the backend's pipeline as a
-local engine; its AI models download the first time a photo is enhanced, and photos wait until the
-GPU is ready) - there is no online enhancement server. Each enhancement is first taken from the
-account's daily quota in Supabase (reserve_my_enhancement) and its outcome recorded
-(finish_my_enhancement), exactly like on the website, so the dashboard and limits stay in step.
+Photos are uploaded to the Boostimise enhancement server (core/server.py), the same one the website
+uses. Each enhancement is first taken from the account's daily quota in Supabase
+(reserve_my_enhancement) and its outcome recorded (finish_my_enhancement), exactly like on the
+website, so the dashboard and limits stay in step.
 """
 from __future__ import annotations
 
@@ -23,14 +22,14 @@ from PySide6.QtWidgets import (
 )
 
 from core import account as acc
-from core import local_gpu, net
+from core import net, server
 from core import webui as W
 from core.account_widgets import LimitDialog, QuotaPill
 from core.paths import data_dir
 
 from . import api
 from .api import DEFAULT_SETTINGS, EnhanceSettings
-from .gpu_status import GpuStatus, SetupPage
+from .server_status import ServerStatus
 from .queue import EnhanceQueue, QueueItem, is_active, is_finished, is_startable
 from .widgets import (
     AnalysisPanel, CompareToolbar, CompareView, Dropzone, EnhancementControls, PhotoBox, ThumbStrip, mip_levels,
@@ -43,7 +42,7 @@ NARROW_BELOW = 900   # page width under which the settings go below the photo
 FEATURES = [("maximize-2", "AI Upscale 2× / 4×", "AI super-resolution with seamless tiling for photos up to 6000×4000."),
             ("scan-face", "Face restoration", "AI face restoration for faces that need it - identity-preserving, never over-processed."),
             ("history", "Photo restoration", "Blur, noise, JPEG artifacts, faded colours and low resolution fixed automatically."),
-            ("shield-check", "Private & local", "Photos are enhanced on your own PC and never leave it.")]
+            ("shield-check", "Works on any PC", "Photos are uploaded to the Boostimise server and enhanced there.")]
 MODES = [("sparkles", "Auto", "Analyze the photo and choose the pipeline automatically"),
          ("scan-face", "Face Enhance", "Prioritise AI face restoration"),
          ("history", "Photo Restore", "Old, blurry, noisy, scanned or heavily compressed photos"),
@@ -118,7 +117,7 @@ class PhotoEnhancerPage(QWidget):
     def __init__(self):
         super().__init__()
         self.account = acc.get()
-        self.gpu = local_gpu.get()
+        self.server = server.get()
         self.prefs = QSettings(str(data_dir("photo_enhancer") / "settings.ini"), QSettings.IniFormat)
         self.q = EnhanceQueue(self)
         self.selected_id: str | None = None
@@ -142,25 +141,19 @@ class PhotoEnhancerPage(QWidget):
         root.addWidget(self.root, 1)
         self.landing = self._build_landing()
         self.workspace = self._build_workspace()
-        self.setup = SetupPage()
         self.root.addWidget(self.landing)
         self.root.addWidget(self.workspace)
-        self.root.addWidget(self.setup)
-        self._setup_done = not self.gpu.supported
 
         self.q.changed.connect(self.refresh)
         self.q.item_changed.connect(self._on_item_changed)
         self.account.changed.connect(self._on_account)
-        self.gpu.changed.connect(self._on_gpu)
+        self.server.changed.connect(self._on_gpu)
         self.health_timer = QTimer(self, interval=10_000, timeout=self.check_health)
         self.refresh_soon_timer = QTimer(self, singleShot=True, interval=800, timeout=self.account.refresh)
         QShortcut(QKeySequence.Paste, self, self.paste, context=Qt.WidgetWithChildrenShortcut)
         self.check_health()
         self.health_timer.start()
         self._on_account()
-        if not self._setup_done:
-            self.root.setCurrentWidget(self.setup)
-            self.gpu.use()   # first run: install the necessary files now, not at the first photo
 
     # ---- building ------------------------------------------------------------------------
     def _build_landing(self) -> QWidget:
@@ -183,7 +176,7 @@ class PhotoEnhancerPage(QWidget):
         upload_card.add(self.dropzone)
         hl.addLayout(_centered(upload_card, 672, (0, 0, 0, 0)))
         hl.addSpacing(16)
-        hl.addLayout(_centered(GpuStatus(), 672, (0, 0, 0, 0)))
+        hl.addLayout(_centered(ServerStatus(), 672, (0, 0, 0, 0)))
         hl.addSpacing(20)
         self.signed_in_as = W.label("", 14, 400, W.MUTED_FG)
         self.hero_pill = QuotaPill()
@@ -311,7 +304,7 @@ class PhotoEnhancerPage(QWidget):
         al.addLayout(self.result_holder)
         self._result_widget: QWidget | None = None
         self._result_key: str | None = None
-        al.addWidget(GpuStatus())
+        al.addWidget(ServerStatus())
         card = W.Box(radius=18, bg=W.CARD, border=W.BORDER, padding=20)
         self.controls = EnhancementControls()
         self.controls.settings_changed.connect(self.on_settings)
@@ -394,7 +387,7 @@ class PhotoEnhancerPage(QWidget):
 
     def page_shown(self):
         self.setFocus()
-        self.gpu.warm()  # this PC's GPU starts while photos are being picked
+        self.server.use()  # looked for while photos are being picked
         self.check_health()
         self.health_timer.start()
 
@@ -443,14 +436,13 @@ class PhotoEnhancerPage(QWidget):
         if shell is not None:
             shell.open_tool("plans")
 
-    # ---- this PC's engine -----------------------------------------------------------------
+    # ---- the server -----------------------------------------------------------------------
     def max_upload_mb(self) -> float:
         return float(((self.health or {}).get("limits") or {}).get("max_upload_mb") or 50)
 
     def check_health(self):
-        """The engine's limits (biggest photo), once it is ready. Where photos are enhanced and why
-        they wait is the GPU card's (gpu_status.py)."""
-        if not self.gpu.base():
+        """The server's limits (biggest photo), once it answers."""
+        if not self.server.base():
             return
 
         def ok(h):
@@ -460,14 +452,12 @@ class PhotoEnhancerPage(QWidget):
         net.run_bg(api.get_health, ok, lambda e: None)
 
     def _on_gpu(self):
-        """This PC's GPU got ready (or stopped)."""
-        if self.gpu.state == "ready" and not self._setup_done:
-            self._setup_done = True      # the setup screen gives way to the enhancer
-        if self.gpu.state == "ready":
+        """The server answered (or went away)."""
+        if self.server.state == "ready":
             self.check_health()
             sel = self.selected
             if sel is not None and not is_finished(sel.status):
-                self.ensure_analysis(sel, self.settings.scale)  # it waited for the GPU
+                self.ensure_analysis(sel, self.settings.scale)  # it waited for the server
         self.refresh()
 
     # ---- photos in -----------------------------------------------------------------------
@@ -540,8 +530,8 @@ class PhotoEnhancerPage(QWidget):
     def ensure_analysis(self, it: QueueItem, scale: int):
         """Fetch (once) the AI analysis shown for a photo."""
         key = f"{it.id}:{scale}"
-        if key in self.analyses or key in self.pending or not self.gpu.base():
-            return   # analysed once this PC's GPU is ready (_on_gpu)
+        if key in self.analyses or key in self.pending or not self.server.base():
+            return   # analysed once the server answers (_on_gpu)
         self.pending.add(key)
 
         def done(res):
@@ -600,7 +590,7 @@ class PhotoEnhancerPage(QWidget):
         if q is not None and q.remaining == 0:
             self.show_limit("limit")
             return
-        self.gpu.use()  # the first time: the AI models for this PC's GPU download (photos wait meanwhile)
+        self.server.use()
         self.q.enhance(self.settings, ids if ids is not None else (None if self.apply_all else [sel.id]))
 
     # ---- images for the viewer -----------------------------------------------------------
@@ -684,9 +674,6 @@ class PhotoEnhancerPage(QWidget):
         if busy != self._busy:
             self._busy = busy
             self.busy_changed.emit(busy)
-        if not self._setup_done:
-            self.root.setCurrentWidget(self.setup)   # the necessary files install first
-            return
         if sel is None:
             self.root.setCurrentWidget(self.landing)
             self._shown_view = None
@@ -740,7 +727,7 @@ class PhotoEnhancerPage(QWidget):
                 self._result_widget.deleteLater()
                 self._result_widget = None
             if done:
-                self._result_widget = result_details(done["result"], api.is_local(done["job_id"]))
+                self._result_widget = result_details(done["result"], False)
                 self.result_holder.addWidget(self._result_widget)
         if done:
             self.analysis_panel.show_data(None, False)
@@ -748,7 +735,7 @@ class PhotoEnhancerPage(QWidget):
             self.analysis_panel.show_data(analysis, a_key in self.pending)
 
         startable = sum(is_startable(i.status) for i in items)
-        no_gpu = not self.gpu.supported or self.gpu.state == "no_gpu"   # nothing can enhance photos here
+        no_gpu = False   # the server does the work, not this PC
         self.controls.set_state(self.settings, analysis, sel.dims, max_scale, no_gpu,
                                 startable == 0 if self.apply_all else sel_busy, self.apply_all, len(items),
                                 startable if self.apply_all else 1)

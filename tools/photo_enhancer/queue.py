@@ -23,7 +23,7 @@ from typing import Protocol
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtGui import QImage, QImageReader
 
-from core import local_gpu, net
+from core import net, server
 from core import webui as W
 
 from . import api
@@ -124,7 +124,7 @@ class EnhanceQueue(QObject):
         self.cooldown_until = 0.0   # after "server queue full": pause new uploads briefly
         self._told_problem = ""     # the toast about why photos can't be enhanced was shown
         self._pump_timer = QTimer(self, singleShot=True, timeout=self.pump)
-        local_gpu.get().changed.connect(self.pump)   # this PC's GPU got ready: waiting photos start
+        server.get().changed.connect(self.pump)   # the server answered: waiting photos start
 
     # ---- lookup ----------------------------------------------------------------------------
     def get(self, item_id: str) -> QueueItem | None:
@@ -210,7 +210,7 @@ class EnhanceQueue(QObject):
             if isinstance(e, net.Cancelled):
                 self._settle(record_id, status="cancelled")
             elif api.must_wait(e):
-                # the engine's queue is full, or this PC's GPU is getting ready again: try again
+                # the server's queue is full, or it is being looked for again: try again
                 # shortly (with a fresh reservation)
                 self._settle(record_id, status="cancelled")
                 self._patch(item_id, status="waiting", stage="waiting", record_id=None)
@@ -240,8 +240,8 @@ class EnhanceQueue(QObject):
                     error=None, retried=it.retried + 1, keep_record=it.record_id, record_id=None)
 
     def _fail_waiting(self, problem: str):
-        """This PC's GPU can't enhance photos (no usable graphics card, it failed, the models could
-        not be downloaded): the photos waiting for it fail with the reason."""
+        """The server can't enhance photos (it can't be reached): the waiting photos fail with the
+        reason."""
         failed = [i for i in self.items if i.status == "waiting"]
         for it in failed:
             if it.keep_record:
@@ -259,12 +259,12 @@ class EnhanceQueue(QObject):
         if wait > 0:
             self._pump_timer.start(int(wait * 1000) + 50)
             return
-        if any(i.status == "waiting" for i in self.items) and not local_gpu.base():
-            problem = local_gpu.problem()
+        if any(i.status == "waiting" for i in self.items) and not server.base():
+            problem = server.problem()
             if problem:
                 self._fail_waiting(problem)
-            # else: this PC's GPU is getting ready; its "changed" signal pumps again
-        while local_gpu.base():
+            # else: the server is being looked for; its "changed" signal pumps again
+        while server.base():
             active = sum(i.status in ACTIVE for i in self.items)
             nxt = next((i for i in self.items if i.status == "waiting"), None)
             if nxt is None or active >= MAX_ACTIVE:
@@ -311,7 +311,7 @@ class EnhanceQueue(QObject):
             if j is None:
                 if it.job_id in missing and cur is not None and cur.job_id == it.job_id:
                     if cur.status != "done":
-                        self._run_again(cur, "this PC's enhancement engine stopped")
+                        self._run_again(cur, "the server no longer has the photo")
                         finished = True
                         continue
                     if cur.status != "done":
@@ -375,7 +375,7 @@ class EnhanceQueue(QObject):
             cur = self.get(it.id)
             if cur is None or cur.status == "done" or cur.job_id != it.job_id:
                 continue
-            self._run_again(cur, "this PC's enhancement engine stopped answering")
+            self._run_again(cur, "the server stopped answering")
 
     # ---- editing the list --------------------------------------------------------------------
     def add(self, paths: list[Path], settings: EnhanceSettings, temp: bool = False,

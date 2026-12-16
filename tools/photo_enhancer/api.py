@@ -1,10 +1,10 @@
-"""Client for the AI enhancement engine on this PC's own GPU (core/local_gpu.py, engine/) - the API
-of the website's lib/api.ts. Blocking calls: run them with core.net.run_bg().
+"""Client for the Boostimise enhancement server (core/server.py) - the API of the website's lib/api.ts.
+Blocking calls: run them with core.net.run_bg().
 
-Photos are enhanced only on this PC: there is no online server. While the GPU is getting ready
-(models downloading, engine starting) a new photo waits (503 engine_starting, ``must_wait``); when
-it can't be used at all the photo fails with the reason (503 gpu_unavailable). A photo the GPU
-could not finish for a reason of its own (``retry_on_gpu``) is tried once more by the queue.
+While the server is being looked for a new photo waits (503 engine_starting, ``must_wait``); when it
+can't be reached the photo fails with the reason (503 gpu_unavailable, the server's own code for
+"can't enhance"). A photo that failed for a reason of the server's (``retry_on_gpu``) is tried once
+more by the queue.
 """
 from __future__ import annotations
 
@@ -17,14 +17,13 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
-from core import local_gpu, net
+from core import net, server
 
 MODES = ("auto", "face", "restore", "upscale")
 FACE_MODELS = ("auto", "codeformer", "gfpgan", "compare")
 ACCEPTED_EXT = (".jpg", ".jpeg", ".png", ".webp")
 CONTENT_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
-LOCAL_PREFIX = "local-"
-# a photo that failed on this PC's GPU for one of these reasons is tried once more
+# a photo that failed on the server for one of these reasons is tried once more
 RETRY_ON_GPU = frozenset({"gpu_unavailable", "gpu_out_of_memory", "out_of_memory", "missing_weights",
                           "processing_failed", "insufficient_disk_space", "io_error", "timeout"})
 
@@ -61,92 +60,75 @@ def _js_bool(v: bool) -> str:
     return "true" if v else "false"
 
 
-# ---- this PC's GPU --------------------------------------------------------------------------
-def is_local(job_id: str | None) -> bool:
-    """A job of this PC's GPU (every job is: there is no online server)."""
-    return bool(job_id) and str(job_id).startswith(LOCAL_PREFIX)
-
-
-def _engine_down(e: BaseException) -> bool:
-    """This PC's engine can't take photos at all now: it stopped, or lost its graphics card."""
+# ---- the server -----------------------------------------------------------------------------
+def _server_down(e: BaseException) -> bool:
+    """The server can't take photos at all now."""
     return isinstance(e, net.HttpError) and (
-        e.status == 0 or (e.status == 503 and e.code in ("gpu_unavailable", "engine_starting")))
+        e.status == 0 or e.code == "unreachable" or (e.status == 503 and e.code in ("gpu_unavailable", "engine_starting")))
 
 
 def must_wait(e: BaseException) -> bool:
-    """A photo that could not start for a reason that passes by itself (the engine's queue is full,
-    or this PC's GPU is still getting ready): it waits and tries again."""
+    """A photo that could not start for a reason that passes by itself (the server's queue is full,
+    or it is still being looked for): it waits and tries again."""
     return isinstance(e, net.HttpError) and e.status == 503 and e.code in ("queue_full", "engine_starting")
 
 
 def _base() -> str:
-    """This PC's engine for a new photo. Raises 503 engine_starting while it is getting ready (the
-    photo waits), 503 gpu_unavailable when it can't enhance photos at all."""
-    base = local_gpu.base()
+    """The server for a new photo. Raises 503 engine_starting while it is being looked for (the photo
+    waits), 503 gpu_unavailable when it can't be used."""
+    base = server.base()
     if base:
         return base
-    problem = local_gpu.problem()
+    problem = server.problem()
     if problem:
         raise net.HttpError(503, "gpu_unavailable", problem)
-    raise net.HttpError(503, "engine_starting", "Waiting for the enhancer to get ready.")
-
-
-def _base_for(job_id: str) -> str:
-    base = local_gpu.address()
-    if base is None:
-        raise net.HttpError(0, "engine_stopped", "This PC's enhancement engine has stopped - enhance the photo again.")
-    return base
+    raise net.HttpError(503, "engine_starting", "Connecting to the server.")
 
 
 def _report(e: BaseException) -> None:
-    if _engine_down(e):
-        local_gpu.report_down(f"{e.status} {e.code}: {e.message}")
+    if _server_down(e):
+        server.report_down(f"{e.status} {e.code}: {e.message}")
 
 
 def retry_on_gpu(job: dict) -> bool:
-    """A job that failed for a reason of this PC's GPU, not of the photo (the engine lost the
-    graphics card, ran out of memory ...): worth one more try once the engine is back."""
+    """A job that failed for a reason of the server, not of the photo: worth one more try."""
     code = (job.get("error") or {}).get("code")
     if code == "gpu_unavailable":
-        local_gpu.report_down("a job lost the enhancer's hardware")
+        server.report_down("a job could not be processed")
     return code in RETRY_ON_GPU
 
 
 def wait_for_gpu(cancel: threading.Event, on_wait: Callable[[str], None] | None = None) -> None:
-    """Blocks until this PC's GPU takes photos (raises net.Cancelled when ``cancel`` is set, the
-    503 gpu_unavailable error when it can't). For worker threads, e.g. Fetch & Enhance."""
+    """Blocks until the server takes photos (raises net.Cancelled when ``cancel`` is set, the 503
+    gpu_unavailable error when it can't be used). For worker threads."""
     told = False
-    while not local_gpu.base():
+    while not server.base():
         if cancel.is_set():
             raise net.Cancelled()
-        problem = local_gpu.problem()
+        problem = server.problem()
         if problem:
             raise net.HttpError(503, "gpu_unavailable", problem)
         if not told and on_wait is not None:
             told = True
-            on_wait("Waiting for the enhancer to get ready")
+            on_wait("Connecting to the server")
         cancel.wait(1.0)
 
 
 # ---- calls -----------------------------------------------------------------------------------
 def get_health() -> dict:
-    """Health of this PC's engine (raises while it is not ready)."""
+    """Health and limits of the server (raises while it is not ready)."""
     try:
         h = net.get_json(f"{_base()}/api/health", timeout=10)
     except net.HttpError as e:
         _report(e)
         raise
     if h.get("status") != "ok":
-        local_gpu.report_down(h.get("reason") or str(h.get("status")))
+        server.report_down(h.get("reason") or str(h.get("status")))
     return h
 
 
-def get_gpu() -> dict:
-    return net.get_json(f"{_base()}/api/gpu", timeout=10)
-
-
 def analyze_image(path: Path, name: str, scale: int) -> dict:
-    """AI analysis + recommended settings for one photo (synchronous on the engine)."""
+    """Analysis + recommended settings for one photo (answered at once by the server)."""
     body = net.Multipart([("scale", str(scale))], "image", name, path, content_type(path))
     try:
         return net.post_multipart(f"{_base()}/api/analyze", body, timeout=120).json()
@@ -156,14 +138,12 @@ def analyze_image(path: Path, name: str, scale: int) -> dict:
 
 
 def get_jobs(ids: list[str]) -> dict:
-    """Status of many jobs in one request: {"jobs": [...], "missing": [...]}. Jobs of an engine that
-    is no longer running are missing."""
-    base = local_gpu.address()
-    if base is None or not ids:
-        return {"jobs": [], "missing": list(ids)}   # the engine stopped: its jobs went with it
+    """Status of many jobs in one request: {"jobs": [...], "missing": [...]}."""
+    if not ids:
+        return {"jobs": [], "missing": []}
     q = urllib.parse.quote(",".join(ids), safe="")
     try:
-        res = net.get_json(f"{base}/api/jobs?ids={q}", timeout=15)
+        res = net.get_json(f"{server.address()}/api/jobs?ids={q}", timeout=15)
     except net.HttpError as e:
         _report(e)
         raise
@@ -172,14 +152,12 @@ def get_jobs(ids: list[str]) -> dict:
 
 def cancel_job(job_id: str):
     """Cancels a running job, or deletes a finished one's results (best effort, in the background)."""
-    base = local_gpu.address()
-    if base is None:
-        return
+    base = server.address()
     net.run_bg(lambda: net.request("DELETE", f"{base}/api/job/{job_id}", timeout=15), None, lambda e: None)
 
 
 def result_url(job: dict, kind: str) -> str:
-    return f"{_base_for(job.get('job_id') or '')}{(job.get('urls') or {}).get(kind, '')}"
+    return f"{server.address()}{(job.get('urls') or {}).get(kind, '')}"
 
 
 def content_type(path: Path) -> str:
@@ -188,12 +166,12 @@ def content_type(path: Path) -> str:
 
 def submit_enhance(path: Path, name: str, s: EnhanceSettings, on_upload: Callable[[float], None] | None,
                    cancel: threading.Event) -> str:
-    """Hands the photo with its settings to this PC's GPU; returns the job id (raises net.Cancelled
-    when aborted, the 503 errors of ``_base`` when the GPU is not ready)."""
+    """Uploads the photo with its settings; returns the job id (raises net.Cancelled when aborted, the
+    503 errors of ``_base`` when the server is not ready)."""
     fields = [("mode", s.mode), ("scale", str(s.scale)), ("strength", f"{s.strength:.2f}"),
               ("face_enhance", _js_bool(s.face_enhance)), ("face_model", s.face_model),
               ("color_enhance", _js_bool(s.color_enhance)), ("quality", str(s.quality))]
-    # omitted fields = "automatic" on the engine
+    # omitted fields = "automatic" on the server
     if s.fidelity is not None:
         fields.append(("fidelity", f"{s.fidelity:.2f}"))
     if s.denoise is not None:
@@ -206,8 +184,8 @@ def submit_enhance(path: Path, name: str, s: EnhanceSettings, on_upload: Callabl
         resp = net.post_multipart(f"{base}/api/enhance", body, timeout=120)
     except net.HttpError as e:
         _report(e)
-        if e.status == 0:   # the engine stopped while taking it: wait for it to be back
-            raise net.HttpError(503, "engine_starting", "This PC's enhancement engine is starting again.") from e
+        if e.status == 0 or e.code == "unreachable":   # lost on the way: wait until the server answers again
+            raise net.HttpError(503, "engine_starting", "Connecting to the server again.") from e
         raise
     data = resp.json() or {}
     if resp.status != 202 or not data.get("job_id"):
@@ -228,7 +206,7 @@ def download_result(job: dict, kind: str, folder: Path, on_progress=None) -> Pat
 def download_zip(job_ids: list[str], fmt: str, folder: Path, on_progress=None) -> Path:
     """One ZIP with all finished results (ids in a form body, so batches of hundreds fit)."""
     name = f"enhanced_photos_{len(job_ids)}_{fmt}.zip"
-    return _zip_from(_base_for(job_ids[0] if job_ids else ""), job_ids, fmt, folder, name, on_progress)
+    return _zip_from(server.address(job_ids[0] if job_ids else ""), job_ids, fmt, folder, name, on_progress)
 
 
 def _zip_from(base: str, job_ids: list[str], fmt: str, folder: Path, name: str, on_progress) -> Path:

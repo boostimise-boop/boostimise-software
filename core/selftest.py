@@ -1,5 +1,5 @@
 """`Boostimise Enhancer.exe --selftest <report.txt>`: opens every page and loads what the pages only
-load later (the style sheet's glyphs, the Photo Enhancer's local GPU engine, Supabase over HTTPS and
+load later (the style sheet's glyphs, the enhancement server, Supabase over HTTPS and
 Realtime), writes one line per check to the report and quits with 1 if anything failed ("skip"
 lines, e.g. no internet, are not failures).
 
@@ -38,73 +38,15 @@ def ui_glyphs():
 
 
 
-def local_engine():
-    """The Photo Enhancer's engine for this PC's GPU: its modules load (ONNX Runtime with DirectML,
-    OpenCV, NumPy), and ``Boostimise Enhancer.exe --engine`` starts in its own process and answers. The AI
-    models are not part of the build, so with a fresh data folder it answers "not downloaded yet"."""
-    import importlib
-    import os
-    import secrets
-    import subprocess
-    import time
+def enhancement_server():
+    """The server photos are enhanced on answers over HTTPS."""
+    from core import net, server
 
-    import onnxruntime as ort
-
-    from core import net
-    from core.local_gpu import free_port
-    from core.paths import FROZEN, ROOT
-
-    for name in ("server", "jobs", "pipeline", "runtime", "faces", "sr", "tiling", "verify", "gpu", "models",
-                 "quality", "color", "sharpening", "image_utils"):
-        importlib.import_module(f"engine.{name}")
-    providers = ort.get_available_providers()
-    assert "DmlExecutionProvider" in providers, f"ONNX Runtime has no DirectML: {providers}"
-    port, token = free_port(), secrets.token_urlsafe(24)
-    cmd = ([sys.executable] if FROZEN else [sys.executable, str(ROOT / "app.py")]) + [
-        "--engine", "--port", str(port), "--parent-pid", str(os.getpid())]
-    proc = subprocess.Popen(cmd, env={**os.environ, "BOOSTIMISE_ENGINE_TOKEN": token}, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     try:
-        started = time.monotonic()
-        while True:
-            assert proc.poll() is None, f"the engine stopped (exit code {proc.returncode})"
-            try:
-                health = net.get_json(f"http://127.0.0.1:{port}/{token}/api/health", timeout=5)
-                if health.get("status") != "starting":
-                    break
-            except net.HttpError:
-                pass
-            assert time.monotonic() - started < 120, "the engine did not answer within 2 minutes"
-            time.sleep(0.3)
-        assert health.get("local") is True, f"unexpected answer {health!r}"
-        reason = health.get("reason") or ""
-        assert health["status"] == "ok" or "not downloaded" in reason or "can't run" in reason, reason
-    finally:
-        proc.kill()
-        proc.wait(10)
-
-
-
-
-
-
-def enhancer_fallback():
-    """What the enhancer tells the user when this PC's graphics hardware fails and it runs on the processor
-    (engine/gpu.py): the plain-words reason, in the neutral wording of the app, and the lost-device test that
-    makes the engine start again one level safer."""
-    from engine import gpu
-
-    lost = "GpuLost: The GPU stopped responding ([ONNXRuntimeError] : 1 : FAIL : 887A0005 The GPU device instance)"
-    assert gpu.device_lost(lost) and not gpu.device_lost("DirectML did not start"), "device_lost is wrong"
-    said = [gpu.describe_failure(w) for w in (
-        lost, "even the small upscaler is too slow on this GPU (a 64 px call takes 0.9 s)",
-        "x does not compute correctly on AMD (gpu: wrong)", "This PC's enhancement engine stopped (exit code 0xc0000005).",
-        "The enhancer took too long to get ready.", "GpuOutOfMemory: DirectML could not create the session: out of memory",
-        "887A0004 The specified device interface or feature level is not supported on this system", "")]
-    assert said[0] == "stopped responding (error 887A0005)", said[0]
-    bad = [t for t in said if not t or any(w in t.lower() for w in ("gpu", "graphics card", "ai model"))]
-    assert not bad, f"empty or not in the app's neutral wording: {bad}"
+        health = net.get_json(f"{server.api_base()}/api/health", timeout=15)
+    except net.HttpError as e:
+        raise Skip(f"the enhancement server can't be reached: {e.message}") from None
+    assert health.get("limits", {}).get("max_upload_mb"), f"unexpected answer {health!r}"
 
 
 def account_config():
@@ -172,7 +114,7 @@ def online_services():
     assert subscribed, f"Realtime not subscribed within 20 s (states {states}, socket: {error})"
 
 
-CHECKS = [ui_glyphs, local_engine, enhancer_fallback, account_config, account_libs, online_services]
+CHECKS = [ui_glyphs, enhancement_server, account_config, account_libs, online_services]
 
 
 class _Collect(logging.Handler):
