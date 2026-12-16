@@ -1048,6 +1048,11 @@ class AutoSlider(QWidget):
             self.changed.emit(v / 100)
 
 
+# Strength, face, denoise, sharpen and colour controls. Hidden: photos use each mode's own values.
+# Set to True to show them again.
+SHOW_FINE_TUNING = False
+
+
 class EnhancementControls(QWidget):
     settings_changed = Signal(object)    # EnhanceSettings
     enhance = Signal()
@@ -1098,6 +1103,14 @@ class EnhancementControls(QWidget):
         lay.addLayout(W.v_col(W.h_row(section_title("Upscale"), None, self.dims), srow, spacing=12))
         lay.addWidget(W.Separator())
 
+        # the fine-tuning controls, in one box that SHOW_FINE_TUNING shows or hides
+        self.fine = QWidget()
+        fine = QVBoxLayout(self.fine)
+        fine.setContentsMargins(0, 0, 0, 0)
+        fine.setSpacing(24)
+        lay.addWidget(self.fine)
+        self.fine.setVisible(SHOW_FINE_TUNING)
+
         # strength
         self.strength_pct = W.label("80%", 12, 400, W.MUTED_FG, mono=True)
         st = W.label("Enhancement strength", 14, 600)
@@ -1105,7 +1118,7 @@ class EnhancementControls(QWidget):
         st.setCursor(Qt.WhatsThisCursor)
         self.strength = W.Slider(0, 100, 80)
         self.strength.valueChanged.connect(lambda v: self._set(strength=v / 100) if not self._updating else None)
-        lay.addLayout(W.v_col(W.h_row(st, None, self.strength_pct), self.strength, spacing=10))
+        fine.addLayout(W.v_col(W.h_row(st, None, self.strength_pct), self.strength, spacing=10))
 
         # face
         self.faces_badge = W.Badge("0 faces", "secondary", px=10)
@@ -1133,23 +1146,23 @@ class EnhancementControls(QWidget):
         self.adv.hide()
         self.face_more = W.wrap(W.v_col(W.h_row(self.adv_btn, None), self.adv, spacing=0))
         face.addWidget(self.face_more)
-        lay.addLayout(face)
-        lay.addWidget(W.Separator())
+        fine.addLayout(face)
+        fine.addWidget(W.Separator())
 
         self.denoise = AutoSlider("Denoise", "Removes camera, low-light and compression noise. Auto uses the measured "
                                   "noise level of your photo.")
         self.denoise.changed.connect(lambda v: self._set(denoise=v))
-        lay.addWidget(self.denoise)
+        fine.addWidget(self.denoise)
         self.sharpen = AutoSlider("Sharpen", "Halo-free detail sharpening applied after upscaling. Restored faces are protected.")
         self.sharpen.changed.connect(lambda v: self._set(sharpen=v))
-        lay.addWidget(self.sharpen)
+        fine.addWidget(self.sharpen)
 
         ct = W.label("Color enhancement", 14, 600)
         ct.setToolTip("Gentle exposure, contrast, white-balance and vibrance correction with a built-in limit on colour change.")
         ct.setCursor(Qt.WhatsThisCursor)
         self.color_switch = W.Switch(True)
         self.color_switch.toggled.connect(lambda v: self._set(color_enhance=v) if not self._updating else None)
-        lay.addLayout(W.h_row(ct, None, self.color_switch))
+        fine.addLayout(W.h_row(ct, None, self.color_switch))
 
         # apply all
         box = W.Box(radius=10, bg=W.tint(W.MUTED, .4), border=W.BORDER, padding=12, layout="h", spacing=12)

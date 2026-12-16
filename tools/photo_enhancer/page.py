@@ -31,7 +31,7 @@ from . import api
 from .api import DEFAULT_SETTINGS, EnhanceSettings
 from .server_status import ServerStatus
 from .queue import EnhanceQueue, QueueItem, is_active, is_finished, is_startable
-from .widgets import (
+from .widgets import (SHOW_FINE_TUNING, 
     AnalysisPanel, CompareToolbar, CompareView, Dropzone, EnhancementControls, PhotoBox, ThumbStrip, mip_levels,
     result_details,
 )
@@ -48,7 +48,7 @@ MODES = [("sparkles", "Auto", "Analyze the photo and choose the pipeline automat
          ("history", "Photo Restore", "Old, blurry, noisy, scanned or heavily compressed photos"),
          ("maximize-2", "Upscale", "Pure AI super-resolution")]
 STEPS = [("image-up", "Upload", "Drag & drop, pick or paste (Ctrl+V) JPG, PNG or WEBP photos - several at once."),
-         ("sliders-horizontal", "Pick your settings", "AI analyzes each photo and recommends denoise, sharpen and face settings."),
+         ("sliders-horizontal", "Pick your settings", "AI analyzes each photo and recommends the best settings."),
          ("download", "Compare & download", "Drag the before/after slider, zoom to 1:1, then download PNG, JPG or all as ZIP.")]
 
 
@@ -216,7 +216,8 @@ class PhotoEnhancerPage(QWidget):
 
         lay.addWidget(W.label("Four ways to enhance", 28, 700, align=Qt.AlignCenter))
         lay.addSpacing(8)
-        lay.addWidget(W.label("Every mode can be fine-tuned: strength, denoise, sharpen, face model and fidelity, colour.",
+        lay.addWidget(W.label("Every mode can be fine-tuned: strength, denoise, sharpen, face model and fidelity, colour."
+                             if SHOW_FINE_TUNING else "Every mode picks the right settings for your photo automatically.",
                               16, 400, W.MUTED_FG, wrap=True, align=Qt.AlignCenter))
         lay.addSpacing(32)
         modes = W.ResponsiveGrid(220, 4, 16, breakpoints=(1, 2, 4))
