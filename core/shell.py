@@ -36,7 +36,7 @@ from tools import TOOLS, Tool
 
 from . import account as acc
 from . import guard as gd
-from . import theme, ui, webui
+from . import theme, ui, updater, webui
 from .account_widgets import AccountChip, SidebarQuota, account_menu
 from .gate import Gate
 from .paths import DATA_DIR
@@ -322,7 +322,16 @@ class MainWindow(QMainWindow):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(0)
         row.addWidget(self.sidebar)
-        row.addWidget(self.stack, 1)
+        column = QVBoxLayout()
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        # shown while a newer version is out: one click downloads and installs it
+        self.update_button = webui.Button("", "download", "default", "default", full=True, weight=600)
+        self.update_button.hide()
+        self.update_button.clicked.connect(self._update)
+        column.addWidget(self.update_button)
+        column.addWidget(self.stack, 1)
+        row.addLayout(column, 1)
         # the sign-in screens, or the sidebar and tools once the account is ready
         self.root = QStackedWidget()
         self.gate = Gate()
@@ -346,9 +355,22 @@ class MainWindow(QMainWindow):
         self.account.state_changed.connect(self._on_account_state)
         self.account.signed_in.connect(self._on_signed_in)
         self.guard.changed.connect(self._on_account_state)
+        self.guard.changed.connect(self._show_update)
+        updater.get().changed.connect(self._show_update)
         self.guard.start(self.account)
         self._on_account_state()
         self.account.start()
+
+    # ---- update ----------------------------------------------------------------------
+    def _show_update(self):
+        v = self.guard.verdict or {}
+        up = updater.get()
+        self.update_button.setVisible(bool(self.guard.update_available and v.get("download_url")))
+        self.update_button.setEnabled(not up.busy)
+        self.update_button.setText(up.label(f"Version {v.get('latest_version')} is available - update now"))
+
+    def _update(self):
+        updater.get().start((self.guard.verdict or {}).get("download_url") or "")
 
     # ---- account ---------------------------------------------------------------------
     def _on_account_state(self, _state: str | None = None):

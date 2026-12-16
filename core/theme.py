@@ -14,7 +14,7 @@ from .paths import ASSETS
 # packaging/build.py reads these four lines (name, publisher, version of the exe and the setup).
 APP_NAME = "Boostimise Enhancer"
 APP_PUBLISHER = "Boostimise"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 APP_ID = "Boostimise.Enhancer"  # Windows taskbar grouping; the setup's shortcuts use the same id
 APP_TAGLINE = "AI Photo Enhancer"
 APP_NAME_BLUE = "Enhancer"  # the end of the name, which the logo's wordmark writes in blue

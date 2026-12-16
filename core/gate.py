@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QHBoxLayout, QScrollArea, QStackedWidget, QVBoxLay
 
 from . import account as acc
 from . import guard as gd
-from . import theme
+from . import theme, updater
 from . import webui as W
 from .account_widgets import PhoneForm
 from .config import AUTH_REDIRECT, PRIVACY_URL, TERMS_URL
@@ -272,7 +272,7 @@ class UpdatePage(W.WebPage):
         self.notes = W.label("", 13, 400, W.FG, wrap=True)
         self.notes_box.add(self.notes)
         card.add(self.notes_box)
-        self.download = W.Button("Download update", "download", "default", "lg", full=True, weight=600)
+        self.download = W.Button("Update now", "download", "default", "lg", full=True, weight=600)
         self.download.clicked.connect(self._open_download)
         card.add(self.download)
         self.again = W.Button("Check again", "refresh-cw", "outline", full=True)
@@ -282,6 +282,7 @@ class UpdatePage(W.WebPage):
         lay.addWidget(W.label(f"Boostimise {theme.APP_VERSION}", 12, 400, W.MUTED_FG, align=Qt.AlignCenter))
         _centered(self, col, 448)
         self.guard.changed.connect(self.refresh)
+        updater.get().changed.connect(self.refresh)
 
     def refresh(self):
         v = self.guard.verdict or {}
@@ -301,6 +302,8 @@ class UpdatePage(W.WebPage):
         self.notes_box.setVisible(updating and bool(notes))
         self.url = v.get("download_url")
         self.download.setVisible(updating and bool(self.url))
+        self.download.setText(updater.get().label("Update now"))
+        self.download.setEnabled(not updater.get().busy)
         checking = self.guard.checking
         self.again.set_loading(checking)
         self.again.setEnabled(not checking)
@@ -308,7 +311,7 @@ class UpdatePage(W.WebPage):
 
     def _open_download(self):
         if self.url:
-            QDesktopServices.openUrl(QUrl(self.url))
+            updater.get().start(self.url)
 
 
 class LoadingPage(W.WebPage):

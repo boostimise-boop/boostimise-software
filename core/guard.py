@@ -341,12 +341,11 @@ class Guard(QObject):
             self._notify_update(latest, verdict.get("download_url"))
 
     def _notify_update(self, latest: str, url: str | None):
-        from PySide6.QtCore import QUrl
-        from PySide6.QtGui import QDesktopServices
-
         from . import webui as W
 
-        action = ("Download", lambda: QDesktopServices.openUrl(QUrl(url))) if url else None
+        from . import updater
+
+        action = ("Update now", lambda: updater.get().start(url)) if url else None
         W.toast.info(f"Boostimise {latest} is available (you have {theme.APP_VERSION}).", action, 12000)
 
 

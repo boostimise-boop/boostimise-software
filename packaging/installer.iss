@@ -62,3 +62,5 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; AppUserModelID: "
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+; an update from inside the app (core/updater.py) is silent: start the new version again
+Filename: "{app}\{#AppExe}"; Flags: nowait skipifnotsilent
