@@ -936,7 +936,7 @@ class AnalysisPanel(QWidget):
             grid.addWidget(_Meter(name, v), i // 2, i % 2)
         box.add(grid)
         reasons = (data.get("plan") or {}).get("reasons") or []
-        if reasons:
+        if reasons and SHOW_ANALYSIS_NOTES:
             box.add(W.Separator())
             for r in reasons:
                 row = W.h_row(W.Icon("circle-check", W.PRIMARY, 14), W.label(r, 12, 400, W.MUTED_FG, wrap=True),
@@ -945,6 +945,9 @@ class AnalysisPanel(QWidget):
                 box.add(row)
         return box
 
+
+# The lines under the analysis meters that explain what was chosen. Hidden; True shows them again.
+SHOW_ANALYSIS_NOTES = False
 
 STAGE_LABELS = {"analysis": "Analysis", "face_detection": "Face detection", "face_restoration": "Face restoration",
                 "upscaling": "Upscaling", "finalizing": "Color / sharpen", "saving": "Saving"}
